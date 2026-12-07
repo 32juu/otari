@@ -29,7 +29,12 @@ from gateway.api.deps import (
 )
 from gateway.api.key_scopes import key_scope, may_read_files
 from gateway.api.routes._guardrail_targets import responses_targets
-from gateway.api.routes._helpers import USER_MISMATCH_METADATA_DETAIL, routing_signal, with_retry_hint
+from gateway.api.routes._helpers import (
+    USER_MISMATCH_METADATA_DETAIL,
+    opening_digest,
+    routing_signal,
+    with_retry_hint,
+)
 from gateway.api.routes._idempotency import IdempotencyGuardDep, IdempotentReplay
 from gateway.api.routes._normalize import (
     interpreter_copies_step,
@@ -54,6 +59,7 @@ from gateway.api.routes._pipeline import (
 from gateway.api.routes._request_tags import RequestMetadata, RequestTagsHeader, forwarded_metadata, resolved_tags
 from gateway.api.routes._schema_derive import SESSION_LABEL_DESC, SESSION_LABEL_MAX_LENGTH, derive_request_base
 from gateway.api.routes._tools import _strip_gateway_fields
+from gateway.api.routes._unavailable_files import report_unavailable_files
 from gateway.core.config import GatewayConfig
 from gateway.core.error_codes import ErrorKind
 from gateway.core.unit_of_work import UnitOfWork
@@ -73,7 +79,7 @@ from gateway.services.inference import (
     with_upstream_user,
 )
 from gateway.services.log_writer import LogWriter
-from gateway.services.mcp_loop import RoundGate, ToolBackend
+from gateway.services.mcp_loop import LoopRounds, RoundGate, ToolBackend
 from gateway.services.mcp_loop_responses import (
     MAX_TOOL_ITERATIONS_CAP,
     responses_tool_loop,
@@ -394,9 +400,12 @@ class _ResponsesAdapter:
         native_tools: frozenset[str] = frozenset(),
         use_budget: ToolUseBudget | None = None,
         round_gate: RoundGate | None = None,
+        rounds: LoopRounds | None = None,
         on_first_response: Callable[[], None] | None = None,
     ) -> AsyncIterator[ResponseStreamEvent]:
         extra: dict[str, Any] = {}
+        if rounds is not None:
+            extra["rounds"] = rounds
         if on_first_response is not None:
             extra["on_first_response"] = on_first_response
         if use_budget is not None:
@@ -449,6 +458,11 @@ def _with_upstream_user(kwargs: dict[str, Any]) -> dict[str, Any]:
 
 _ADAPTER = _ResponsesAdapter()
 
+BACKGROUND_REFUSED_DETAIL = (
+    "background is not supported: the gateway cannot read a background response back to bill it. "
+    "Send the request without background, and stream it if it runs long."
+)
+
 
 @router.post("/responses", response_model=None, openapi_extra=key_scope(KeyScope.INFERENCE_RUN))
 async def create_response(
@@ -471,6 +485,13 @@ async def create_response(
     Supports MCP tool-use loops, sandboxed code execution, and SearXNG
     web_search.
     """
+    if getattr(request_body, "background", None):
+        # The provider answers a queued response with no usage and bills the run
+        # later, and nothing here can fetch it back, so no budget or funds see it.
+        raise _ADAPTER.error(400, BACKGROUND_REFUSED_DETAIL, ErrorKind.INVALID_REQUEST)
+    report_files = report_unavailable_files(
+        raw_request, lambda detail: _ADAPTER.error(400, detail, ErrorKind.INVALID_REQUEST)
+    )
     # max_output_tokens comes from an extra="allow" body, so it may be absent,
     # non-int, or negative — only trust a non-negative int for the estimate.
     raw_max_output = getattr(request_body, "max_output_tokens", None)
@@ -502,6 +523,7 @@ async def create_response(
             workspace_id=target.file_workspace_id,
             upstream_user=target.upstream_user,
             country_gate=target.country_gate,
+            vision_spend=target.vision_spend,
             sandbox_requested=sandbox_requested(
                 request_body.tools,
                 config=config,
@@ -547,7 +569,14 @@ async def create_response(
             master_key_user_required_detail=_MASTER_KEY_USER_REQUIRED,
             user_forbidden_detail=USER_MISMATCH_METADATA_DETAIL,
             streaming=bool(request_body.stream),
-            routing_signal=lambda: routing_signal(raw_request),
+            routing_signal=lambda: routing_signal(
+                raw_request,
+                prompt_cache_key=request_body.prompt_cache_key,
+                # A turn that continues stored state sends only its new input, which opens nothing.
+                opening=None
+                if request_body.previous_response_id or request_body.conversation
+                else opening_digest(request_body.instructions, request_body.input),
+            ),
             normalize_messages=_normalize,
             declared=declared,
             code_execution_policies=tool_ports.code_execution_policy,
@@ -674,6 +703,7 @@ async def create_response(
             base_request_fields=base_request_fields,
             prepare_kwargs=prepare_kwargs,
             response=response,
+            report_unavailable_files=report_files,
         )
 
     # ------------------------------------------------------------------

@@ -43,7 +43,7 @@ from gateway.core.config import (
 from gateway.models.usage import UsageLog
 from gateway.models.users import User
 
-from .conftest import ALL_KEY_SCOPES
+from .conftest import ALL_KEY_SCOPES, serve_search_tools
 
 _MODEL = "openai:gpt-4o-mini"
 
@@ -579,9 +579,12 @@ def test_invalid_web_search_max_uses_is_rejected_by_this_format(
     client: TestClient,
     api_key_header: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
+    test_config: GatewayConfig,
 ) -> None:
     """A malformed cap is a 400 in this format's own envelope, not an uncapped request."""
-    monkeypatch.setenv("OTARI_WEB_SEARCH_URL", "http://127.0.0.1:9999/search")
+    serve_search_tools(
+        monkeypatch, test_config, {"searxng": {"provider": "searxng", "api_base": "http://127.0.0.1:9999/search"}}
+    )
 
     resp = client.post(
         f"{API_ROOT}/responses",
@@ -638,11 +641,9 @@ def test_provider_code_execution_passes_through_to_upstream(
 def test_provider_web_tool_passes_through_to_upstream(
     client: TestClient,
     api_key_header: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch,
     tool_type: str,
 ) -> None:
     """Provider-native web declarations pass through to the provider."""
-    monkeypatch.delenv("OTARI_WEB_SEARCH_URL", raising=False)
     captured: dict[str, Any] = {}
 
     async def fake_aresponses(**kwargs: Any) -> Response:
@@ -915,6 +916,7 @@ def test_stream_mcp_servers_dispatches_through_tool_loop_stream(
         max_iterations: int,
         native_tools: frozenset[str] = frozenset(),
         use_budget: Any = None,
+        rounds: Any = None,
     ) -> AsyncIterator[ResponseStreamEvent]:
         seen["pool"] = pool
         seen["max_iterations"] = max_iterations
@@ -972,6 +974,7 @@ def test_stream_mcp_pool_close_failure_does_not_cut_off_the_stream(
         max_iterations: int,
         native_tools: frozenset[str] = frozenset(),
         use_budget: Any = None,
+        rounds: Any = None,
     ) -> AsyncIterator[ResponseStreamEvent]:
         yield _stream_completed_event()
 
@@ -1014,6 +1017,7 @@ def test_stream_sandbox_close_failure_does_not_cut_off_the_stream(
         max_iterations: int,
         native_tools: frozenset[str] = frozenset(),
         use_budget: Any = None,
+        rounds: Any = None,
     ) -> AsyncIterator[ResponseStreamEvent]:
         yield _stream_completed_event()
 
@@ -1060,6 +1064,7 @@ def test_stream_code_execution_dispatches_through_sandbox(
         max_iterations: int,
         native_tools: frozenset[str] = frozenset(),
         use_budget: Any = None,
+        rounds: Any = None,
     ) -> AsyncIterator[ResponseStreamEvent]:
         pool_seen.append(pool)
         yield _stream_completed_event()

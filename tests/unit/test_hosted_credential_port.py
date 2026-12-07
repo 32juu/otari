@@ -25,6 +25,7 @@ import logging
 import uuid
 from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from decimal import Decimal
 from typing import Any, cast
 from unittest.mock import AsyncMock
@@ -867,6 +868,7 @@ class RecordingBilling:
         billed: BilledModel | None,
         tools: frozenset[str],
         actor_user_id: uuid.UUID | None,
+        api_key_id: str | None = None,
     ) -> None:
         self.calls.append(("require_funds_on_deposit", organization_id))
         self.billed.append(billed)
@@ -891,10 +893,23 @@ class RecordingBilling:
     async def file_allowance(self, *, organization_id: uuid.UUID, actor_user_id: uuid.UUID) -> FileAllowance | None:
         return None
 
-    async def hold(self, *, organization_id: uuid.UUID, amount: Decimal) -> None:
+    async def hold(self, *, organization_id: uuid.UUID, amount: Decimal, hold_id: str) -> None:
         raise AssertionError("the completion path places no holds")
 
-    async def release_hold(self, *, organization_id: uuid.UUID, amount: Decimal) -> None:
+    async def release_hold(self, *, organization_id: uuid.UUID, amount: Decimal, hold_id: str) -> None:
+        raise AssertionError("the completion path places no holds")
+
+    async def hold_for_call(
+        self,
+        *,
+        organization_id: uuid.UUID,
+        amount: Decimal,
+        billed: BilledModel,
+        actor_user_id: uuid.UUID | None,
+        api_key_id: str | None,
+        lasts: timedelta,
+        hold_id: str,
+    ) -> Decimal:
         raise AssertionError("the completion path places no holds")
 
     async def charge(
@@ -907,6 +922,7 @@ class RecordingBilling:
         description: str | None = None,
         actor_user_id: uuid.UUID | None = None,
         api_key_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> None:
         self.calls.append(("charge", organization_id, amount, description, actor_user_id, api_key_id))
         self.billed.append(billed)

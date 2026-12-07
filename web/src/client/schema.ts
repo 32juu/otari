@@ -47,10 +47,11 @@ export interface paths {
          * Block Email
          * @description Block an address, or a domain and its subdomains, from holding an account on this deployment.
          *
-         *     A blocked address cannot sign up, be added to or invited into an organization, or sign in by password,
+         *     A blocked address cannot sign up, be invited into an organization, or sign in by password,
          *     passkey or provider, and nothing is mailed to it for signup, verification or a password reset. Every
-         *     existing account the entry matches has its dashboard sessions ended now; the account itself is kept, so
-         *     removing the entry lets it sign in again. API keys are not affected.
+         *     existing account the entry matches has its dashboard sessions ended now, and its API keys are refused with 401
+         *     while the entry stands. The account and its keys are kept, so removing the entry lets it sign in and its keys
+         *     work again, unless another entry, such as its domain, still matches it.
          *
          *     Refused with 400 for a value that is neither an address nor a domain, or one that would block your own
          *     address or the deployment's bootstrap operator's, and with 409 for one already blocked.
@@ -832,7 +833,11 @@ export interface paths {
          *     from signing in until it verifies, so there is nothing yet to sign it into.
          *
          *     Refused with a 400 where the deployment publishes terms and ``terms_accepted``
-         *     is not set, whatever the address.
+         *     is not set, whatever the address. Also refused with a 400 and code
+         *     ``disposable_email_address`` when the deployment's signup policy rejects a
+         *     disposable email domain, including for invited addresses. Refused with a 403
+         *     and code ``signup_verification_required`` when the deployment's signup
+         *     challenge (a CAPTCHA) does not admit ``challenge_token``, before any of that.
          *
          *     With an ``invite`` that names this address, the account is verified as it is
          *     created and ``verified`` says so: the invitation reached the mailbox, so a
@@ -4649,12 +4654,12 @@ export interface paths {
          * Invite Active Organization Member
          * @description Invite an address to the caller's active organization by email.
          *
-         *     Organization owners and admins only. Unlike ``POST /me/members``, the
-         *     membership lands ``invited`` rather than ``active``: it becomes active
-         *     once the recipient accepts (``POST /api/v1/invitations/accept``). When the
-         *     email did not go out (``mail_sent`` is false: mail is not configured, the
-         *     send failed, or the invitation mail limit was reached), the response
-         *     carries the accept link so the caller can share it themselves, except under
+         *     Organization owners and admins only. The membership lands ``invited``
+         *     rather than ``active``: it becomes active once the recipient accepts
+         *     (``POST /api/v1/invitations/accept``). When the email did not go out
+         *     (``mail_sent`` is false: mail is not configured, the send failed, or the
+         *     invitation mail limit was reached), the response carries the accept link so
+         *     the caller can share it themselves, except under
          *     ``open_signup`` to a caller who is not a deployment operator, whose invitee
          *     accepts from their pending invitations once signed in. An address whose
          *     invitation is still pending is refused; reissue that invitation to send a
@@ -4760,23 +4765,7 @@ export interface paths {
          */
         get: operations["organizations-list_active_organization_members"];
         put?: never;
-        /**
-         * Create Active Organization Member
-         * @description Add a member to the caller's active organization, by email address.
-         *
-         *     Organization owners and admins only. The member is active immediately, with
-         *     no invitation to accept and no email sent, so the person has to be told
-         *     some other way. An address that belongs to no identity yet creates one,
-         *     which gets in by signing up, by "Forgot your password?" or by a Google or
-         *     GitHub sign-in; on a deployment with no mail and no provider it waits for
-         *     an operator's password link, so invite it instead
-         *     (``POST /me/member-invitations``), whose link can set its first password.
-         *
-         *     On a deployment with ``open_signup`` on, only a deployment operator may add
-         *     members this way (403 for anyone else, who invites instead). An address at an
-         *     email domain another organization has verified is refused with 409.
-         */
-        post: operations["organizations-create_active_organization_member"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -6054,7 +6043,7 @@ export interface paths {
         head?: never;
         /**
          * Update Org Web Search Key
-         * @description Rename a key, replace its secret, or change its api_base or options. Organization owners and admins only.
+         * @description Change a key's name, secret, api_base, options or fetch_tool. Organization owners and admins only.
          *
          *     Its kind and provider are fixed. A new api_base on a key that holds a secret
          *     needs that secret in the same request, `api_key` and any masked `options`
@@ -8544,9 +8533,10 @@ export interface paths {
          * List Videos
          * @description The caller's video jobs, newest first, from the gateway's own records.
          *
-         *     A key sees the jobs its user started in its workspace; the master key sees
-         *     every job. The records say what the gateway knows without asking a
-         *     provider; a job's status is ``GET /api/v1/videos/{video_id}``'s.
+         *     A key sees the jobs its user started in its workspace, and a service key
+         *     also those it started for its owner's end users; the master key sees every
+         *     job. The records say what the gateway knows without asking a provider; a
+         *     job's status is ``GET /api/v1/videos/{video_id}``'s.
          */
         get: operations["videos-list_videos"];
         put?: never;
@@ -8567,6 +8557,9 @@ export interface paths {
          *     - Master key + user field: Use specified user (must exist)
          *     - API key + user field: Use specified user (must exist)
          *     - API key without user field: Use the shared "default" user
+         *     - Service key: a ``user`` field names one of the key owner's end users,
+         *       created on first use on the budget ``Otari-End-User-Budget`` names (or
+         *       the key's default), and the job is reserved against that end user's budget.
          */
         post: operations["videos-create_video"];
         delete?: never;
@@ -8590,7 +8583,8 @@ export interface paths {
          *     model's per-second video price. A job whose length neither the provider
          *     nor the request states is billed what the provider charged for it, else
          *     the length its reservation assumed. A key reads only the jobs its user
-         *     started in its workspace; the master key reads any job.
+         *     started in its workspace, and a service key also those it started for its
+         *     owner's end users; the master key reads any job.
          */
         get: operations["videos-retrieve_video"];
         put?: never;
@@ -8614,7 +8608,10 @@ export interface paths {
          *
          *     Reads the job first, so a completed job is billed here as it would be on
          *     ``GET /api/v1/videos/{video_id}``. A job still running, or one that failed,
-         *     is a 409 naming its status.
+         *     is a 409 naming its status. A job whose provider returned the video inline,
+         *     with no URL saved from a later response, is asked of the provider on each
+         *     read. A completion with no downloadable output is a 409 whether the provider
+         *     still holds the job or has forgotten it: Otari keeps no video bytes of its own.
          */
         get: operations["videos-retrieve_video_content"];
         put?: never;
@@ -10232,61 +10229,6 @@ export interface components {
             key_suffix: string | null;
         };
         /**
-         * ActiveOrganizationMemberCreateRequest
-         * @description Add someone to the caller's organization, optionally into workspaces at once.
-         */
-        ActiveOrganizationMemberCreateRequest: {
-            /**
-             * Email
-             * Format: email
-             */
-            email: string;
-            /**
-             * Role
-             * @default member
-             * @enum {string}
-             */
-            role: "owner" | "admin" | "member" | "viewer";
-            /** Workspace Assignments */
-            workspace_assignments?: components["schemas"]["WorkspaceAssignmentRequest"][] | null;
-        };
-        /**
-         * ActiveOrganizationMemberCreateResultPublic
-         * @description The outcome of adding a member directly.
-         *
-         *     The platform answers ``invited`` on both its branches, because being added
-         *     there always needs acceptance. A direct add here needs none, so it answers
-         *     on the other arm of the same union, ``active``, and the invitation fields
-         *     stay null; inviting answers ``InviteOrganizationMemberResultPublic``.
-         */
-        ActiveOrganizationMemberCreateResultPublic: {
-            /** Attribution User Id */
-            attribution_user_id?: string | null;
-            /** Created At */
-            created_at?: string | null;
-            /** Email */
-            email: string;
-            /** Expires At */
-            expires_at?: string | null;
-            /** Full Name */
-            full_name?: string | null;
-            /** Invitation Id */
-            invitation_id?: string | null;
-            /** Organization Member Id */
-            organization_member_id?: string | null;
-            /** Role */
-            role: string;
-            /**
-             * Status
-             * @enum {string}
-             */
-            status: "active" | "invited";
-            /** Updated At */
-            updated_at?: string | null;
-            /** User Id */
-            user_id?: string | null;
-        };
-        /**
          * ActiveOrganizationMemberPublic
          * @description A member row joined to the identity behind it, as the roster shows it.
          *
@@ -11433,7 +11375,7 @@ export interface components {
         BlockedEmailCreatedPublic: {
             /**
              * Blocked Account Count
-             * @description How many existing accounts the entry matches. Their dashboard sessions were ended.
+             * @description How many existing accounts the entry matches. Their dashboard sessions were ended, and their API keys are refused while the entry stands.
              */
             blocked_account_count: number;
             /**
@@ -11885,9 +11827,9 @@ export interface components {
          *
          *     ``email`` and ``full_name`` are nullable for opposite reasons. A local
          *     operator identity has no address, because first boot provisions it with a
-         *     name and nothing to sign in with but the master key; a member added by
-         *     address has no name until they claim the identity and supply one. So a shell
-         *     has to be ready to draw either one alone.
+         *     name and nothing to sign in with but the master key; an invited member has
+         *     no name until they claim the identity and supply one. So a shell has to be
+         *     ready to draw either one alone.
          */
         CallerIdentityPublic: {
             /**
@@ -12949,7 +12891,7 @@ export interface components {
             api_base?: string | null;
             /**
              * Fetch Tool
-             * @description A search instance's enrichment fetch instance. Null means the fetch default enriches it.
+             * @description A search instance's enrichment fetch instance, or none for no page. Null: the fetch default.
              */
             fetch_tool?: string | null;
             /**
@@ -13494,7 +13436,7 @@ export interface components {
             api_key?: string | null;
             /**
              * Fetch Tool
-             * @description For a search instance: the fetch instance that enriches its results, a configured or stored one or builtin_fetch. Omit it for the fetch default.
+             * @description For a search instance: the fetch instance that enriches its results, a configured or stored one or builtin_fetch, or none to read no page. Omit it for the fetch default.
              */
             fetch_tool?: string | null;
             /**
@@ -13621,7 +13563,7 @@ export interface components {
             decryptable: boolean;
             /**
              * Fetch Tool
-             * @description A search instance's enrichment fetch instance. Null means the fetch default enriches it.
+             * @description A search instance's enrichment fetch instance, or none for no page. Null: the fetch default.
              */
             fetch_tool?: string | null;
             /**
@@ -13863,7 +13805,7 @@ export interface components {
             oauth_providers: string[];
             /**
              * Open Signup
-             * @description Whether POST /api/v1/auth/signup creates an account for an address nobody has added yet, each with an organization of its own, or only lets an address an admin already put on the roster set its password. The signup page reads as registration or as claiming an invitation accordingly, and the sign-in screen links to it with the wording that matches.
+             * @description Whether POST /api/v1/auth/signup creates an account for an address no organization wants, each with an organization of its own, or only lets an address an organization still wants set its password. The signup page reads as registration or as claiming an invitation accordingly, and the sign-in screen links to it with the wording that matches.
              */
             open_signup: boolean;
             /**
@@ -16614,11 +16556,6 @@ export interface components {
         /**
          * InviteOrganizationMemberRequest
          * @description Invite an address to the caller's organization, optionally into workspaces at once.
-         *
-         *     Field-for-field ``ActiveOrganizationMemberCreateRequest``'s twin: the two
-         *     requests ask for the same thing and differ only in what creating one
-         *     produces (this lands ``invited`` and emails a link; that lands ``active``
-         *     immediately).
          */
         InviteOrganizationMemberRequest: {
             /**
@@ -16939,7 +16876,7 @@ export interface components {
             decryptable: boolean;
             /**
              * Fetch Tool
-             * @description A search instance's enrichment fetch instance. Null means the fetch default enriches it.
+             * @description A search instance's enrichment fetch instance, or none for no page. Null: the fetch default.
              */
             fetch_tool?: string | null;
             /**
@@ -18647,7 +18584,7 @@ export interface components {
             new_account: boolean;
             /**
              * Password Removed
-             * @description Whether this sign-in removed a password the account held: the first provider sign-in on an address nobody had proven removes the password set before then. The person can set a new one from Account settings.
+             * @description Whether this sign-in removed a password the account held: a sign-in through a link the account already holds retires the credentials set before it where its address carried no proof.
              * @default false
              */
             password_removed: boolean;
@@ -19213,6 +19150,11 @@ export interface components {
              */
             api_key?: string | null;
             /**
+             * Fetch Tool
+             * @description On a search key, none reads no page of its results. Refused on a fetch key.
+             */
+            fetch_tool?: string | null;
+            /**
              * Kind
              * @description Whether the key serves the search tool or the fetch tool, and enrichment. Fixed once created.
              * @default search
@@ -19251,6 +19193,11 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /**
+             * Fetch Tool
+             * @description none on a search key that reads no page.
+             */
+            fetch_tool?: string | null;
             /**
              * Id
              * Format: uuid
@@ -19291,7 +19238,7 @@ export interface components {
         };
         /**
          * OrgWebSearchKeyUpdateRequest
-         * @description A partial update: only what is set is applied, and ``null`` clears ``api_base`` or ``options``.
+         * @description A partial update: only what is set is applied, and ``null`` clears ``api_base``, ``options`` or ``fetch_tool``.
          *
          *     ``kind`` is fixed once a key is created, so sending it is refused.
          */
@@ -19300,6 +19247,11 @@ export interface components {
             api_base?: string | null;
             /** Api Key */
             api_key?: string | null;
+            /**
+             * Fetch Tool
+             * @description none, on a search key; null clears it.
+             */
+            fetch_tool?: string | null;
             /** Name */
             name?: string | null;
             /** Options */
@@ -22875,7 +22827,7 @@ export interface components {
             max_urls_per_call?: number | null;
             /**
              * Options
-             * @description The native options a tool may set, under the provider's own names. Null when there is no schema for the provider yet, so a tool's options are passed unchecked.
+             * @description The native options a tool may set, under the provider's own names.
              */
             options?: components["schemas"]["SearchProviderOptionSchema"][] | null;
             /**
@@ -23100,7 +23052,7 @@ export interface components {
             api_key?: string | null;
             /**
              * Fetch Tool
-             * @description For a search instance: the fetch instance that enriches its results, a configured or stored one or builtin_fetch. Omit it for the fetch default.
+             * @description For a search instance: the fetch instance that enriches its results, a configured or stored one or builtin_fetch, or none to read no page. Omit it for the fetch default.
              */
             fetch_tool?: string | null;
             /**
@@ -23230,6 +23182,27 @@ export interface components {
             transport: string;
         };
         /**
+         * SessionModelPublic
+         * @description One model a session's requests named.
+         */
+        SessionModelPublic: {
+            /**
+             * Maker
+             * @description The maker's vendor slug, the prefix of a catalog id (`deepseek`, `moonshotai`); null where nobody can say who made it.
+             */
+            maker: string | null;
+            /**
+             * Model
+             * @description The id its spans named it by; of several spellings, the one with the most tokens.
+             */
+            model: string;
+            /**
+             * Name
+             * @description The catalog's name for the model, or, for a model the catalog does not list, its id without the maker's prefix.
+             */
+            name: string;
+        };
+        /**
          * SessionResponse
          * @description A freshly minted dashboard session (the token travels only in the cookie).
          */
@@ -23350,8 +23323,13 @@ export interface components {
          */
         SignupRequest: {
             /**
+             * Challenge Token
+             * @description Proof from the deployment's signup challenge, such as a CAPTCHA token. Ignored where the deployment asks for none. At most 4096 characters: a longer value is refused with 422 whatever the deployment asks for.
+             */
+            challenge_token?: string | null;
+            /**
              * Email
-             * @description The address to sign in with. An address an admin added or invited where this deployment keeps signup closed; any address where the bootstrap reports open_signup.
+             * @description The address to sign in with. Where this deployment keeps signup closed, an address an organization still wants: an active member, or an invitee with a pending invitation. Any address where the bootstrap reports open_signup.
              */
             email: string;
             /**
@@ -23604,7 +23582,7 @@ export interface components {
             expires_at: string;
             /**
              * Password Removed
-             * @description Whether this sign-in removed a password the account held: the first provider sign-in on an address nobody had proven removes the password set before then.
+             * @description Whether this sign-in removed a password the account held: a sign-in through a link the account already holds retires the credentials set before it where its address carried no proof.
              * @default false
              */
             password_removed: boolean;
@@ -23660,7 +23638,7 @@ export interface components {
             decryptable: boolean;
             /**
              * Fetch Tool
-             * @description A search instance's enrichment fetch instance. Null means the fetch default enriches it.
+             * @description A search instance's enrichment fetch instance, or none for no page. Null: the fetch default.
              */
             fetch_tool?: string | null;
             /**
@@ -24265,12 +24243,94 @@ export interface components {
             /** Turns */
             turns: components["schemas"]["TurnPublic"][];
         };
+        /**
+         * TraceListItemPublic
+         * @description One agent session as the session list shows it, with the models it used.
+         */
+        TraceListItemPublic: {
+            /** Api Key Id */
+            api_key_id: string | null;
+            /**
+             * Client Language
+             * @description The language the client was written in, from its SDK's headers or its HTTP library's User-Agent. `javascript` covers TypeScript.
+             */
+            client_language?: ("python" | "javascript" | "go" | "java" | "rust" | "ruby") | null;
+            /**
+             * Client Version
+             * @description The client's version, from its own User-Agent.
+             */
+            client_version?: string | null;
+            /**
+             * Cost
+             * @description USD, a snapshot of the usage rows' cost. Usage stays the billing record.
+             */
+            cost: number;
+            /**
+             * Error Count
+             * @description Spans that ended in an error no fallback recovered, including tools' errors, which do not fail the session.
+             */
+            error_count: number;
+            /**
+             * Harness
+             * @description The agent or client that sent the requests, from its User-Agent.
+             */
+            harness: string | null;
+            /** Input Tokens */
+            input_tokens: number;
+            /**
+             * Last Activity At
+             * Format: date-time
+             */
+            last_activity_at: string;
+            /**
+             * Models
+             * @description Every model the session's spans name, a failed attempt's included, one per model however many ids it was requested as: the most tokens first, then the first used.
+             */
+            models: components["schemas"]["SessionModelPublic"][];
+            /** Name */
+            name: string | null;
+            /** Output Tokens */
+            output_tokens: number;
+            /**
+             * Private
+             * @description Whether any of its model requests was served inside an attested enclave, encrypted by the client.
+             * @default false
+             */
+            private: boolean;
+            /**
+             * Session Source
+             * @description What grouped the session's requests: the client's own id, its agent harness's id, an OTLP conversation id, or nothing (a single request).
+             * @enum {string}
+             */
+            session_source: "client" | "harness" | "otlp" | "none";
+            /** Span Count */
+            span_count: number;
+            /**
+             * Started At
+             * Format: date-time
+             */
+            started_at: string;
+            /**
+             * Step Count
+             * @description Requests the gateway served in the session.
+             */
+            step_count: number;
+            /** Trace Id */
+            trace_id: string;
+            /** User Id */
+            user_id: string | null;
+            /**
+             * Workspace Id
+             * Format: uuid
+             */
+            workspace_id: string;
+        };
         /** TraceListPublic */
         TraceListPublic: {
             /** Has More */
             has_more: boolean;
             /** Items */
-            items: components["schemas"]["TraceSummaryPublic"][];
+            items: components["schemas"]["TraceListItemPublic"][];
         };
         /** TraceSeriesPublic */
         TraceSeriesPublic: {
@@ -24325,6 +24385,12 @@ export interface components {
             name: string | null;
             /** Output Tokens */
             output_tokens: number;
+            /**
+             * Private
+             * @description Whether any of its model requests was served inside an attested enclave, encrypted by the client.
+             * @default false
+             */
+            private: boolean;
             /**
              * Session Source
              * @description What grouped the session's requests: the client's own id, its agent harness's id, an OTLP conversation id, or nothing (a single request).
@@ -24739,7 +24805,7 @@ export interface components {
             expected_updated_at?: string | null;
             /**
              * Fetch Tool
-             * @description For a search instance: the fetch instance that enriches its results. Null clears it.
+             * @description For a search instance: the fetch instance that enriches its results, or none. Null clears it.
              */
             fetch_tool?: string | null;
             /**
@@ -25735,7 +25801,7 @@ export interface components {
         };
         /**
          * WorkspaceAssignmentRequest
-         * @description A workspace and the role to grant in it, applied when a member is added.
+         * @description A workspace and the role to grant in it, applied when a member joins.
          */
         WorkspaceAssignmentRequest: {
             /**
@@ -34900,39 +34966,6 @@ export interface operations {
             };
         };
     };
-    "organizations-create_active_organization_member": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ActiveOrganizationMemberCreateRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ActiveOrganizationMemberCreateResultPublic"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     "organizations-remove_active_organization_member": {
         parameters: {
             query?: never;
@@ -41343,7 +41376,7 @@ export interface operations {
                     "video/*": unknown;
                 };
             };
-            /** @description The job has not completed */
+            /** @description The job has not completed, or it completed with no downloadable output: the provider returned the video inline only, and may or may not still hold the job */
             409: {
                 headers: {
                     [name: string]: unknown;

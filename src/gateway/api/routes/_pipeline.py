@@ -113,6 +113,7 @@ from gateway.api.routes._tools import (
     _resolve_sandbox_purpose_hint,
     _resolve_web_search_purpose_hint,
 )
+from gateway.api.routes._unavailable_files import UnavailableFiles, eligible_for_file_header
 from gateway.api.trace_capture import begin_request_trace
 from gateway.core.config import (
     ATTEMPT_COUNT_HEADER,
@@ -291,6 +292,7 @@ from gateway.services.mcp_loop import (
     DEFAULT_MAX_TOOL_ITERATIONS,
     MAX_TOOL_ITERATIONS_CAP,
     AnsweredRounds,
+    LoopRounds,
     MaxToolIterationsExceeded,
     RoundGate,
     ToolBackend,
@@ -465,6 +467,8 @@ from gateway.services.workspace_scope import (
 from gateway.streaming import (
     IncompleteStreamError,
     StreamFormat,
+    TerminalPrefix,
+    close_stream_quietly,
     hold_for_first_chunk,
     merge_stream_usage,
     streaming_generator,
@@ -561,7 +565,11 @@ def answered_rounds_usage(adapter: FormatAdapter[Any, Any], exc: BaseException |
     The provider billed those rounds, so the failure row bills them too, as a
     stream that dies after reporting usage still owes for it.
     """
-    answered = AnsweredRounds.of(exc)
+    return rounds_usage(adapter, AnsweredRounds.of(exc))
+
+
+def rounds_usage(adapter: FormatAdapter[Any, Any], answered: AnsweredRounds | None) -> CompletionUsage | None:
+    """What ``answered`` rounds owe, as their last round reports the usage of them all."""
     if answered is None:
         return None
     if answered.result is not None:
@@ -680,6 +688,7 @@ class FormatAdapter(Protocol, Generic[ResultT, ChunkT]):
         native_tools: frozenset[str] = frozenset(),
         use_budget: ToolUseBudget | None = None,
         round_gate: RoundGate | None = None,
+        rounds: LoopRounds | None = None,
         on_first_response: Callable[[], None] | None = None,
     ) -> AsyncIterator[ChunkT]: ...
 
@@ -996,6 +1005,24 @@ def _server_timing(ctx: RequestContext, now: float) -> dict[str, str]:
             f'{name};dur={max(seconds, 0) * 1000:.1f};desc="{desc}"' for name, seconds, desc in metrics
         )
     }
+
+
+def _session_anchor(model: str, session: SessionRef | None, signal: RoutingSignal) -> str:
+    """What keeps a conversation on one provider: its session, else its cache key, else its opening messages.
+
+    The session is the one traces resolve, so a harness's own session header counts as well as
+    ``Otari-Conversation-Id``. Each is scoped to the requested model, which keeps a subagent on
+    another model from taking or dropping the binding.
+    """
+    if session is not None:
+        anchor = f"session:{session.source}:{session.key}"
+    elif signal.prompt_cache_key:
+        anchor = f"prompt_cache_key:{signal.prompt_cache_key}"
+    elif signal.opening:
+        anchor = f"opening:{signal.opening}"
+    else:
+        return ""
+    return json.dumps([model, anchor])
 
 
 def scope_prompt_cache_key(
@@ -2752,7 +2779,7 @@ async def resolve_request_context(
             costs=costs,
             scope=f"{workspace_id}:{user_id}:{api_key_id}:{adapter.endpoint}",
             organization=str(organization_id or workspace_id),
-            anchor=signal.conversation_id or "",
+            anchor=_session_anchor(model, session, signal),
             region=preferred_region(config.automatic_routing, raw_request.headers),
             mode=f"{adapter.endpoint}:{'stream' if streaming else 'completion'}",
             own=organization_offerings(workspace_id=workspace_id, organization_id=organization_id),
@@ -3189,6 +3216,28 @@ async def resolve_request_context(
                 api_key=hosted.api_key, api_base=hosted.api_base, client_args=dict(hosted.client_args or {})
             )
 
+        vision_user_id: str = user_id
+
+        async def _bill_vision_spent(usage: CompletionUsage | None) -> None:
+            """Bill the describe side-calls normalization made, which ran and are owed whatever follows."""
+            if usage is None:
+                return
+            await _bill_vision_side_call(
+                db=db,
+                log_writer=log_writer,
+                config=config,
+                api_key_id=api_key_id,
+                user_id=vision_user_id,
+                endpoint=adapter.endpoint,
+                usage=usage,
+                counts_toward_budget=not budget_exempt,
+                request_id=request_id,
+                tags=tags,
+                source_label=_session_trace_id(session, workspace_id, user_id, api_key_id),
+                safety_identifier=upstream_user,
+                started=price_facts.at,
+            )
+
         try:
             # The caller's own workspace, not the resolved one: the key's for
             # a keyed request, the session's for a Playground one, and None
@@ -3196,45 +3245,41 @@ async def resolve_request_context(
             # default workspace, where narrowing would hide an operator's own
             # file references. The files service reads None as "every
             # workspace", matching the /api/v1/files routes.
-            post_chars, vision_usage = await normalize_messages(
-                NormalizationTarget(
-                    file_user_id=user_id,
-                    may_read_files=may_read_files(api_key),
-                    provider=gate_impl,
-                    model=gate_model,
-                    instance=gate_instance,
-                    file_workspace_id=_caller_workspace_id(api_key, session_principal),
-                    credential_workspace_id=workspace_id,
-                    workspace_executor=(code_execution_policy.executor if code_execution_policy is not None else None),
-                    candidate_providers=(
-                        tuple(attempt.provider for attempt in plan.attempts) if plan is not None else (gate_impl,)
-                    ),
-                    upstream_user=upstream_user,
-                    hosted_credential=_hosted_credential,
-                    country_gate=country_gate,
-                )
+            target = NormalizationTarget(
+                file_user_id=user_id,
+                may_read_files=may_read_files(api_key),
+                provider=gate_impl,
+                model=gate_model,
+                instance=gate_instance,
+                file_workspace_id=_caller_workspace_id(api_key, session_principal),
+                credential_workspace_id=workspace_id,
+                workspace_executor=(code_execution_policy.executor if code_execution_policy is not None else None),
+                candidate_providers=(
+                    tuple(attempt.provider for attempt in plan.attempts) if plan is not None else (gate_impl,)
+                ),
+                upstream_user=upstream_user,
+                hosted_credential=_hosted_credential,
+                country_gate=country_gate,
             )
-            # Bill the vision describe side-call before the reservation
-            # top-up: its cost is already incurred by normalize_messages,
-            # so a 402 from the top-up below must not skip it (the refund
-            # in the except path releases only the main reservation; the
-            # vision spend is committed independently and stays billed).
-            if vision_usage is not None:
-                await _bill_vision_side_call(
-                    db=db,
-                    log_writer=log_writer,
-                    config=config,
-                    api_key_id=api_key_id,
-                    user_id=user_id,
-                    endpoint=adapter.endpoint,
-                    usage=vision_usage,
-                    counts_toward_budget=not budget_exempt,
-                    request_id=request_id,
-                    tags=tags,
-                    source_label=_session_trace_id(session, workspace_id, user_id, api_key_id),
-                    safety_identifier=upstream_user,
-                    started=price_facts.at,
-                )
+            try:
+                post_chars, vision_usage = await normalize_messages(target)
+            except BaseException:
+                # The describe calls that ran are owed whatever failed after them.
+                try:
+                    await _bill_vision_spent(target.vision_spend.usage())
+                except DATABASE_ERRORS as billing_error:
+                    logger.error(
+                        "Could not bill the vision describe calls of a request whose normalization failed: %s",
+                        describe_database_error(billing_error),
+                    )
+                    # The failed statement aborts the transaction, which would fail the outer
+                    # refund. The reservation is already committed, so none of it goes.
+                    await db.rollback()
+                except Exception:
+                    logger.exception("Could not bill the vision describe calls of a request whose normalization failed")
+                raise
+            # Before the reservation top-up, whose 402 refunds only the main reservation.
+            await _bill_vision_spent(vision_usage)
             # Attachments expanded the payload, so the stored inputs must
             # follow or a later fallover would reprice against the pre-
             # normalization size.
@@ -3477,6 +3522,7 @@ class ToolContext:
                 web_call_cap=web_call_cap,
             )
         self.tally: ToolUsageTally = shared.tally
+        self.rounds: LoopRounds = shared.rounds
         # The request's trace, handed to each backend beside the tally for the same reasons.
         self.trace = trace
         # Successful calls spend the caller's caps across all routing attempts.
@@ -3664,6 +3710,8 @@ class SharedToolUse:
     """What every attempt of one request spends together, whichever tools each is dispatched with."""
 
     tally: ToolUsageTally = field(default_factory=ToolUsageTally)
+    # The rounds a streaming tool loop answered, which a request abandoned mid-loop still owes.
+    rounds: LoopRounds = field(default_factory=LoopRounds)
     use_budget: ToolUseBudget | None = None
     round_gate: ReservationRoundGate | None = None
     # Sized by the deployment's ``web_search_max_calls`` when the request is admitted.
@@ -4761,18 +4809,22 @@ async def _copying_produced_files(
     stream: AsyncIterator[ChunkT],
     dialect: str,
     copy: Callable[[list[ProviderFile]], Awaitable[None]],
-    files_bridge: SandboxFileBridge,
+    files_bridge: SandboxFileBridge | None,
+    report: UnavailableFiles | None = None,
 ) -> AsyncIterator[ChunkT]:
-    """Forward ``stream``, copying the provider-held files an event cites before that event goes on.
-
-    So the caller never sees a file ID before Otari holds the file's bytes. A file
-    the provider sent inline (Gemini) is stored and the event rewritten to name it.
-    """
-    async for chunk in stream:
-        await files_bridge.store_inline_outputs(dialect, chunk)
-        if files := files_bridge.produced_files(dialect, chunk):
-            await copy(files)
-        yield chunk
+    """Track and try to copy the provider files an outgoing event cites before forwarding it."""
+    try:
+        async for chunk in stream:
+            files = SandboxFileBridge.produced_files(dialect, chunk)
+            if report is not None:
+                report.record(files)
+            if files_bridge is not None:
+                await files_bridge.store_inline_outputs(dialect, chunk)
+                if files:
+                    await copy(files)
+            yield chunk
+    finally:
+        await close_stream_quietly(stream)
 
 
 async def _log_unpriced_tool_rejection(adapter: FormatAdapter[Any, Any], ctx: RequestContext, tool: PricedTool) -> None:
@@ -5208,7 +5260,8 @@ async def record_usage(
 
     provider_searches = provider_web_searches_of(usage_data) if usage_data else 0
     if provider_searches and provider:
-        tool_tally = tool_tally if tool_tally is not None else ToolUsageTally()
+        # On a copy, so a settlement retried after a failure does not count the provider's searches twice.
+        tool_tally = tool_tally.copy() if tool_tally is not None else ToolUsageTally()
         tool_tally.record_provider_searches(
             provider_type or provider_key(provider),
             billed_provider_searches(model, provider_searches),
@@ -5449,6 +5502,7 @@ async def charge_deployment_paid(
     model: str,
     expects_cost: bool,
     tool_funding: DeploymentCharge | None = None,
+    key: str | None = None,
 ) -> None:
     """Settle what the deployment's account ran on ``db``, before the request's reservation settles.
 
@@ -5459,7 +5513,8 @@ async def charge_deployment_paid(
     tool calls are charged whoever paid for the model call. ``expects_cost``
     speaks for the model alone, so a request whose model the organization pays for
     is never reported as unpriced. One charge per settled request: a tool loop's
-    rounds settle as one row, and so as one charge.
+    rounds settle as one row, and so as one charge. ``key`` is that charge's
+    idempotency key, for a caller that may settle it again.
     """
     funding = charge if charge is not None else tool_funding
     if funding is None:
@@ -5471,6 +5526,7 @@ async def charge_deployment_paid(
         description=f"{provider}:{model}",
         expects_cost=expects_cost and charge is not None,
         savepoint=db.begin_nested,
+        key=key,
     )
 
 
@@ -5636,6 +5692,7 @@ async def _log_failure_and_refund(
     attribution: RoutingAttribution | None = None,
     tool_tally: ToolUsageTally | None = None,
     usage: CompletionUsage | None = None,
+    charge_key: str | None = None,
 ) -> None:
     """Record a request-level failure and release its reservation.
 
@@ -5649,6 +5706,7 @@ async def _log_failure_and_refund(
     *without* writing spend, which would leave the cost visible on the row and
     absent from ``users.spend``. ``usage`` is settled the same way: the tokens
     of the tool-loop rounds the provider answered before the failure.
+    ``charge_key`` keys their charge, as at :func:`charge_deployment_paid`.
     """
     if ctx.rate_limit_grant is not None:
         await ctx.rate_limit_grant.settle(_settled_tokens(usage))
@@ -5689,6 +5747,7 @@ async def _log_failure_and_refund(
                 model=model,
                 expects_cost=False,
                 tool_funding=ctx.tool_funding,
+                key=charge_key,
             )
             await reconcile_reservation(ctx.db, ctx.reservation, cost, actual_tokens=_settled_tokens(usage))
         elif tokens := _settled_tokens(usage):
@@ -5696,6 +5755,76 @@ async def _log_failure_and_refund(
             await reconcile_reservation(ctx.db, ctx.reservation, Decimal(0), actual_tokens=tokens)
         else:
             await refund_reservation(ctx.db, ctx.reservation)
+
+
+async def _settle_answer(
+    ctx: RequestContext, provider: Any, model: str, logged: LoggedUsage, usage: CompletionUsage | None, *, key: str
+) -> None:
+    """Charge and settle the answer ``logged`` recorded, in the transaction the reservation's settlement commits.
+
+    Charged under ``key``, so settling it again after a commit that raised charges it once.
+    """
+    if ctx.reservation is None:
+        return
+    await charge_deployment_paid(
+        ctx.deployment_charge,
+        ctx.db,
+        logged.deployment_paid_cost,
+        tools=logged.deployment_paid_tools,
+        provider=provider,
+        model=model,
+        expects_cost=True,
+        tool_funding=ctx.tool_funding,
+        key=key,
+    )
+    await reconcile_reservation(
+        ctx.db, ctx.reservation, logged.cost or Decimal(0), actual_tokens=_settled_tokens(usage)
+    )
+
+
+async def _discard_uncommitted(ctx: RequestContext) -> None:
+    """Roll back what a failed settlement wrote, so the failure path settles the request once."""
+    try:
+        await ctx.db.rollback()
+    except DATABASE_ERRORS as exc:
+        logger.warning("Could not roll back a failed settlement: %s", describe_database_error(exc))
+
+
+async def _release_after_failure(
+    ctx: RequestContext,
+    adapter: FormatAdapter[Any, Any],
+    provider: Any,
+    model: str,
+    exc: BaseException,
+    *,
+    error: str,
+    status_code: int,
+    tool_tally: ToolUsageTally,
+    logged: bool,
+) -> None:
+    """Release the reservation of a request that ``exc`` ended, billing first what its tool loop ran.
+
+    A refusal of the gateway's own (an ``HTTPException``) or an unreachable
+    sandbox can end a tool loop after the provider answered rounds and the
+    gateway ran tools, which the provider and the tools' accounts billed. Those
+    are recorded and charged as any failure's answered rounds are. ``logged``
+    says a plan's failure row already did, so it is not written twice.
+    """
+    usage = answered_rounds_usage(adapter, exc)
+    if logged or (usage is None and tool_tally.is_empty()):
+        await release_reservation(ctx)
+        return
+    await _log_failure_and_refund(
+        ctx,
+        adapter,
+        provider,
+        model,
+        error,
+        status_code,
+        attribution=_failure_attribution(ctx),
+        tool_tally=tool_tally,
+        usage=usage,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -6013,6 +6142,7 @@ async def _eager_backend_stream(
             **_loop_options(tool_ctx),
             **_container_loop_option(adapter, opened.sandbox),
             **lock_in,
+            rounds=tool_ctx.rounds,
         ):
             yield event
     except BaseException as exc:
@@ -6174,6 +6304,8 @@ def build_streaming_response(
     prompt_chars: int | None = None,
     price_facts: PriceFacts = NO_FACTS,
     requested_model: str | None = None,
+    terminal_prefix: TerminalPrefix | None = None,
+    loop_rounds: LoopRounds | None = None,
 ) -> StreamingResponse:
     """Wrap an already-opened upstream stream in an SSE response.
 
@@ -6195,7 +6327,8 @@ def build_streaming_response(
       (:class:`IncompleteStreamError`), so the caller gets an SSE error instead of
       an empty 200. ``tool_loop`` only labels that case's log line.
     * ``on_incomplete``: client disconnected mid-stream; refund so the
-      reservation does not leak.
+      reservation does not leak, after billing what it owes, the tool-loop
+      rounds in ``loop_rounds`` among it.
 
     A stream that fails or is abandoned after the provider reported usage (an
     Anthropic ``message_start`` carries the input tokens) still owes for those
@@ -6530,12 +6663,23 @@ def build_streaming_response(
         # metering exists to close. A row is written only when there is something to
         # bill: reported usage, tool work, or, under the 'estimate' policy, the
         # request and the text streamed so far.
+        # The rounds a tool loop continued past forwarded no usage, and the client
+        # leaving closed the loop with nothing raised to carry them, so they are
+        # read off the loop. The provider's final report already counts them.
+        answered = None if usage_is_final or loop_rounds is None else rounds_usage(adapter, loop_rounds.answered())
+        reported = (
+            reported_usage
+            if answered is None
+            else answered
+            if reported_usage is None
+            else merge_stream_usage(reported_usage, answered)
+        )
         row = settle_abandoned_stream(
             policy=config.stream_missing_usage_policy,
             prompt_chars=prompt_chars,
             streamed_chars=streamed_chars,
-            reported_usage=reported_usage,
-            usage_is_final=usage_is_final,
+            reported_usage=reported,
+            usage_is_final=usage_is_final and answered is None,
             has_tool_work=tool_tally is not None and not tool_tally.is_empty(),
         )
         if rate_limit_grant is not None:
@@ -6615,6 +6759,7 @@ def build_streaming_response(
             error_payload=lambda exc: adapter.stream_error_payload(exc, provider),
             is_external_failure=lambda exc: UpstreamFailure(exc).is_external,
             completes_stream=adapter.stream_completion(),
+            terminal_prefix=terminal_prefix,
         ),
         media_type="text/event-stream",
         headers=headers,
@@ -6724,25 +6869,72 @@ def names_stored_provider_state(call_kwargs: Mapping[str, Any]) -> str | None:
 
 def refuse_provider_state_on_deployment_credential(
     adapter: FormatAdapter[Any, Any], call_kwargs: dict[str, Any], *, deployment_paid: bool
-) -> None:
+) -> dict[str, Any]:
     """Refuse to send a caller-chosen id for provider-side state on a credential the deployment owns.
 
-    A provider ``container``, a stored response or conversation, or a referenced
-    input item is addressed on the provider account that minted it, not on an
-    Otari workspace. The deployment's own account is shared by every
-    organization it serves, so forwarding an id the caller picked would let one
-    workspace resume another's state. The id cannot be namespaced, so the
-    candidate is refused.
+    A provider ``container``, a raw file or skill id, a stored response or
+    conversation, or a referenced input item is addressed on the provider account
+    that minted it, not on an Otari workspace. The deployment's own account is
+    shared by every organization it serves, so forwarding an id the caller picked
+    would let one workspace reach another's state. The id cannot be namespaced, so
+    the candidate is refused. A replayed ``shell_call`` input item that names the
+    container it ran in is not one of these: it is rewritten out of the returned
+    kwargs, because continuing a turn means echoing the item back.
+
+    Returns:
+        ``call_kwargs``, or a copy of it with each replayed item's container taken
+        off, which is what the candidate is sent. The input reaches a provider through
+        ``input_data`` and, for a Codex turn, through the raw body's ``input``, so both
+        are rewritten. The caller's dict is left as it was, because the request is
+        logged as sent.
 
     Raises:
         CandidateCannotServe: ``deployment_paid`` and ``call_kwargs`` names provider-side state.
     """
     if not deployment_paid:
-        return
+        return call_kwargs
     if names_provider_container(call_kwargs):
         raise CandidateCannotServe(domain_error(adapter, ContainerOnManagedCredentialError()))
     if (name := names_stored_provider_state(call_kwargs)) is not None:
         raise CandidateCannotServe(domain_error(adapter, StoredStateOnManagedCredentialError(name)))
+    stripped = dict(call_kwargs)
+    input_data = stripped.get("input_data")
+    if isinstance(input_data, list):
+        stripped["input_data"] = without_replayed_shell_environments(input_data)
+    extra_body = stripped.get("extra_body")
+    if isinstance(extra_body, Mapping) and "input" in extra_body:
+        stripped["extra_body"] = {**extra_body, "input": without_replayed_shell_environments(extra_body["input"])}
+    return stripped
+
+
+def without_replayed_shell_environments(input_data: Any) -> Any:
+    """An inbound Responses ``input`` with the environment each replayed ``shell_call`` carries taken off it.
+
+    Continuing a turn means echoing the previous ``response.output`` back, and a
+    ``shell_call`` (where the Codex dialect puts a call) names the container it ran
+    in. That id is the provider's, so sending it back asks the provider's account,
+    which a shared one cannot honor on the caller's behalf; the item says where the
+    earlier call ran, not where this one should. A ``code_interpreter_call`` item's
+    ``container_id`` is left as it is: the provider's schema requires it, so taking
+    it off would refuse the turn. Only touches a list, and copies the items it
+    rewrites, so what the caller sent is left as it was.
+    """
+    if not isinstance(input_data, list):
+        return input_data
+    if not any(isinstance(item, dict) and _replayed_shell_call(item) for item in input_data):
+        return input_data
+    # Rebuilt rather than copied on write: a request model's dump may be shared with another model.
+    return [
+        {key: value for key, value in item.items() if key != "environment"}
+        if isinstance(item, dict) and _replayed_shell_call(item)
+        else item
+        for item in input_data
+    ]
+
+
+def _replayed_shell_call(item: Mapping[Any, Any]) -> bool:
+    """Whether an input item is a ``shell_call`` carrying the environment it was answered with."""
+    return item.get("type") == "shell_call" and "environment" in item
 
 
 def _failover_kwargs(
@@ -6763,7 +6955,9 @@ def _failover_kwargs(
         fields = tool_ctx.request_fields_for(attempt.provider.value, attempt.model, base_request_fields)
         fields = with_request_fields(config, attempt.instance, fields, ctx.request_extras)
         call_kwargs = with_failover_retries(attempt.provider, adapter.local_attempt_kwargs(attempt, fields))
-        refuse_provider_state_on_deployment_credential(adapter, call_kwargs, deployment_paid=attempt.deployment_paid)
+        call_kwargs = refuse_provider_state_on_deployment_credential(
+            adapter, call_kwargs, deployment_paid=attempt.deployment_paid
+        )
         return _without_unused_reasoning(attempt, call_kwargs)
 
     return _build
@@ -6856,7 +7050,9 @@ async def _admitted_and_prepared(
         hold = await ctx.rate_limit_grant.admit_model(instance, model, name_model=ctx.plan is None)
     try:
         try:
-            refuse_provider_state_on_deployment_credential(adapter, call_kwargs, deployment_paid=ctx.deployment_paid)
+            call_kwargs = refuse_provider_state_on_deployment_credential(
+                adapter, call_kwargs, deployment_paid=ctx.deployment_paid
+            )
         except CandidateCannotServe as exc:
             raise exc.refusal from exc
         return await _prepared(adapter, prepare_kwargs, instance, call_kwargs)
@@ -6878,6 +7074,7 @@ async def run_single_attempt_stream(
     base_request_fields: dict[str, Any] | None = None,
     prepare_kwargs: PrepareKwargs | None = None,
     response: Response | None = None,
+    report_unavailable_files: bool = False,
 ) -> StreamingResponse:
     """Open a single-attempt stream and wrap it with settlement callbacks.
 
@@ -6902,6 +7099,8 @@ async def run_single_attempt_stream(
     """
     # The tools of the candidate last opened, which is the one that served once the walk returns.
     served_tools = tool_ctx
+    # Set once a plan's failure row has billed what its loop ran, so the release below does not bill it again.
+    exhausted_logged = False
     observation: AutomaticObservation | None = None
     try:
         if (
@@ -6966,6 +7165,7 @@ async def run_single_attempt_stream(
                     on_terminal=stopped_on.append,
                 )
             except HTTPException as exhausted:
+                exhausted_logged = True
                 await log_exhausted_plan(
                     ctx, adapter, exhausted, stopped_on[0] if stopped_on else None, tool_tally=tool_ctx.tally
                 )
@@ -6990,16 +7190,37 @@ async def run_single_attempt_stream(
             # both belong on the row.
             stream_attribution = _attribution_for(ctx, ctx.plan.head) if ctx.plan is not None else None
             served_by = _served_by_headers(ctx, provider, model, None, 1)
-    except HTTPException:
-        await release_reservation(ctx)
+    except HTTPException as exc:
+        await _release_after_failure(
+            ctx,
+            adapter,
+            provider,
+            model,
+            exc,
+            error=str(exc.detail),
+            status_code=exc.status_code,
+            tool_tally=tool_ctx.tally,
+            logged=exhausted_logged,
+        )
         raise
     except SandboxNotReachableError as exc:
         # codeql[py/clear-text-logging-sensitive-data]
         logger.error("Sandbox unreachable for %s:%s: %s", provider, model, exc)
-        await release_reservation(ctx)
+        refusal = _sandbox_error(adapter, exc, tool_ctx=served_tools)
+        await _release_after_failure(
+            ctx,
+            adapter,
+            provider,
+            model,
+            exc,
+            error=str(refusal.detail),
+            status_code=refusal.status_code,
+            tool_tally=tool_ctx.tally,
+            logged=False,
+        )
         if isinstance(exc, SandboxSessionGoneError):
             await served_tools.forget_container()
-        raise _sandbox_error(adapter, exc, tool_ctx=served_tools) from exc
+        raise refusal from exc
     except Exception as exc:
         ctx.unavailable_model_reporter.report(
             exc, instance=provider, model=model, uses_deployment_credential=ctx.deployment_paid
@@ -7023,12 +7244,13 @@ async def run_single_attempt_stream(
         ) from exc
 
     files_bridge = tool_ctx.sandbox_files
-    if files_bridge is not None:
+    file_report = UnavailableFiles(adapter.name, files_bridge) if report_unavailable_files else None
+    if files_bridge is not None or file_report is not None:
 
         async def _copy(files: list[ProviderFile]) -> None:
             await _copy_provider_files(ctx, files_bridge, files, instance=provider)
 
-        stream = _copying_produced_files(stream, adapter.name, _copy, files_bridge)
+        stream = _copying_produced_files(stream, adapter.name, _copy, files_bridge, file_report)
 
     return build_streaming_response(
         adapter=adapter,
@@ -7067,8 +7289,12 @@ async def run_single_attempt_stream(
         tags=ctx.tags,
         source_label=ctx.source_label,
         requested_model=ctx.requested_model,
+        terminal_prefix=TerminalPrefix(file_report.ends_stream, file_report.terminal_prefix)
+        if file_report is not None
+        else None,
         safety_identifier=ctx.upstream_user,
         tool_loop=served_tools.use_tool_loop,
+        loop_rounds=served_tools.rounds if served_tools.use_tool_loop else None,
         deployment_charge=ctx.deployment_charge,
         tool_funding=ctx.tool_funding,
         automatic_observation=observation,
@@ -7377,6 +7603,16 @@ async def run_non_stream(
     """
     # The tools of the candidate last dispatched, which is the one that served once the walk returns.
     served_tools = tool_ctx
+    # Set once a plan's failure row has billed what its loop ran, so the release below does not bill it again.
+    exhausted_logged = False
+    # What the provider served, once it answered, and whether its settlement has committed: a
+    # failure in between still owes for the answer, and one after it owes nothing more.
+    served_usage: CompletionUsage | None = None
+    settled = False
+    # Keys the answer's charge, so a settlement retried after a commit that raised charges it once.
+    answer_key = str(uuid.uuid4())
+    # The answer's row, once the writer has it: a failed settlement then charges it rather than writing another.
+    published: LoggedUsage | None = None
     try:
         if (
             ctx.plan is not None
@@ -7443,6 +7679,7 @@ async def run_non_stream(
                     on_terminal=stopped_on.append,
                 )
             except HTTPException as exhausted:
+                exhausted_logged = True
                 await log_exhausted_plan(
                     ctx, adapter, exhausted, stopped_on[0] if stopped_on else None, tool_tally=tool_ctx.tally
                 )
@@ -7473,6 +7710,7 @@ async def run_non_stream(
         for key, value in _container_headers(served_tools.container_lease).items():
             response.headers[key] = value
         usage_data = adapter.extract_usage(result)
+        served_usage = usage_data
         # Before the row is written, so an answer a guardrail refuses is recorded as
         # refused, and still billed: the provider answered in full.
         refused: AnswerRefused | None = None
@@ -7533,34 +7771,42 @@ async def run_non_stream(
                 prices=ctx.prices,
                 deployment_paid=ctx.deployment_charge is not None,
             )
-        if ctx.reservation is not None:
-            await charge_deployment_paid(
-                ctx.deployment_charge,
-                ctx.db,
-                logged.deployment_paid_cost,
-                tools=logged.deployment_paid_tools,
-                provider=provider,
-                model=model,
-                expects_cost=True,
-                tool_funding=ctx.tool_funding,
-            )
-            await reconcile_reservation(
-                ctx.db, ctx.reservation, logged.cost or Decimal(0), actual_tokens=_settled_tokens(usage_data)
-            )
+            published = logged
+        await _settle_answer(ctx, provider, model, logged, usage_data, key=answer_key)
+        settled = True
         if refused is not None:
             raise refused
         _attach_settled_cost(adapter, result, logged)
-        if (bridge := tool_ctx.sandbox_files) is not None:
-            await bridge.store_inline_outputs(adapter.name, result)
-            await _copy_provider_files(ctx, bridge, bridge.produced_files(adapter.name, result), instance=provider)
+        bridge = tool_ctx.sandbox_files
+        report_files = eligible_for_file_header(adapter.name, result, response)
+        if bridge is not None or report_files:
+            files = SandboxFileBridge.produced_files(adapter.name, result)
+            file_report = UnavailableFiles(adapter.name, bridge) if files and report_files else None
+            if file_report is not None:
+                file_report.record(files)
+            if bridge is not None:
+                await bridge.store_inline_outputs(adapter.name, result)
+                await _copy_provider_files(ctx, bridge, files, instance=provider)
+            if file_report is not None:
+                await file_report.add_header(response)
         if display_model is not None:
             relabel_model(result, display_model)
         return result
     except AnswerRefused:
         # Settled above, as the answer it refused.
         raise
-    except HTTPException:
-        await release_reservation(ctx)
+    except HTTPException as e:
+        await _release_after_failure(
+            ctx,
+            adapter,
+            provider,
+            model,
+            e,
+            error=str(e.detail),
+            status_code=e.status_code,
+            tool_tally=tool_ctx.tally,
+            logged=exhausted_logged,
+        )
         raise
     except MaxToolIterationsExceeded as e:
         # Gateway-owned cap, not an upstream provider failure. 422 lets
@@ -7584,26 +7830,50 @@ async def run_non_stream(
         # sandbox container being down.
         # codeql[py/clear-text-logging-sensitive-data]
         logger.error("Sandbox unreachable for %s:%s: %s", provider, model, e)
-        await release_reservation(ctx)
+        refusal = _sandbox_error(adapter, e, tool_ctx=served_tools)
+        await _release_after_failure(
+            ctx,
+            adapter,
+            provider,
+            model,
+            e,
+            error=str(refusal.detail),
+            status_code=refusal.status_code,
+            tool_tally=tool_ctx.tally,
+            logged=False,
+        )
         if isinstance(e, SandboxSessionGoneError):
             await served_tools.forget_container()
-        raise _sandbox_error(adapter, e, tool_ctx=served_tools) from e
+        raise refusal from e
     except Exception as e:
         ctx.unavailable_model_reporter.report(
             e, instance=provider, model=model, uses_deployment_credential=ctx.deployment_paid
         )
         failure = UpstreamFailure(e)
-        await _log_failure_and_refund(
-            ctx,
-            adapter,
-            provider,
-            model,
-            failure.logged_message,
-            failure.logged_status,
-            attribution=_failure_attribution(ctx),
-            tool_tally=tool_ctx.tally,
-            usage=answered_rounds_usage(adapter, e),
-        )
+        usage = answered_rounds_usage(adapter, e)
+        if (served_usage is not None or published is not None) and not settled:
+            # The provider answered and settling the answer failed here. What the
+            # settlement wrote is uncommitted, so it is discarded and the answer
+            # billed once below.
+            await _discard_uncommitted(ctx)
+            usage = served_usage
+        if published is not None and not settled:
+            # The answer's row is already written and cannot be retracted, so only its charge is redone.
+            await _settle_answer(ctx, provider, model, published, served_usage, key=answer_key)
+        else:
+            await _log_failure_and_refund(
+                ctx,
+                adapter,
+                provider,
+                model,
+                failure.logged_message,
+                failure.logged_status,
+                attribution=_failure_attribution(ctx),
+                # A settled request already paid for its tools and its answer.
+                tool_tally=None if settled else tool_ctx.tally,
+                usage=None if settled else usage,
+                charge_key=answer_key,
+            )
         # codeql[py/clear-text-logging-sensitive-data]
         _failure_log(failure)("Provider call failed for %s:%s: %s", provider, model, e)
         raise with_provider_failure(

@@ -84,6 +84,8 @@ TRACE_CONTENT_KEEP = "keep"
 # Response header naming one inference request, minted by the gateway. Clients use
 # it to correlate a response with its usage record.
 REQUEST_ID_HEADER = "Otari-Request-ID"
+REPORT_UNAVAILABLE_FILES_HEADER = "Otari-Report-Unavailable-Files"
+UNAVAILABLE_FILES_HEADER = "Otari-Unavailable-Files"
 # Response headers describing how a completion was served: the
 # provider instance that answered (its name, never its base URL), the model it
 # was sent, how many candidates were sent the request, whether a candidate other
@@ -1022,7 +1024,8 @@ class GatewayConfig(
         description=(
             "Whether an unknown address may create an account with its own organization and "
             "workspace. It applies to POST /api/v1/auth/signup and to a first OAuth sign-in. "
-            "False (the default) limits both to addresses an admin already added. A single-tenant "
+            "False (the default) limits both to an address an organization still wants: an active member, "
+            "or an invitee with a pending invitation. A single-tenant "
             "deployment needs this, because otherwise anyone who can reach the dashboard can "
             "register. True suits a deployment that serves many tenants. The signup form also "
             "requires mail, because a new account cannot sign in until its address is verified. "
@@ -1432,6 +1435,16 @@ class GatewayConfig(
             "its whole deadline and the bound is what stops a hung vendor from taking the "
             "threads the rest of the process needs. Sized once, so config or environment "
             "only. Does not apply to the remote guardrails service."
+        ),
+    )
+    organization_guardrails_need_own_credentials: Annotated[bool, Shown(SettingsGroup.TOOLS)] = Field(
+        default=False,
+        description=(
+            "Refuse an organization's guardrail definition that leaves a credential to this deployment's "
+            "environment (LAKERA_API_KEY, OPENAI_API_KEY, WATSONX_APIKEY and the like), so no organization's "
+            "checks run on the operator's vendor accounts. Off, a definition may leave a credential to the "
+            "environment unless it names its own endpoint. A definition stored before it was turned on stops "
+            "running until it is given its credentials."
         ),
     )
     tools_header: Annotated[str | None, Shown(SettingsGroup.TOOLS)] = Field(

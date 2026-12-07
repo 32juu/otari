@@ -7,9 +7,11 @@ from decimal import Decimal
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import httpx2
 import openai
 import pytest
+from any_llm.exceptions import InvalidRequestError
 from any_llm.types.video import VideoError, VideoJob, VideoOutput
 from any_llm.utils.exception_handler import convert_exception
 from fastapi.testclient import TestClient
@@ -21,6 +23,7 @@ from gateway.core.config import API_KEY_HEADER, API_ROOT
 from gateway.core.error_codes import ERROR_CODE_HEADER, PRICING_REQUIRED
 from gateway.models.inference import VideoJobRecord
 from gateway.models.usage import UsageLog
+from gateway.models.users import User
 from gateway.services.inference import VideoJobService
 
 from .conftest import held_reservations
@@ -557,6 +560,59 @@ def test_a_job_rendered_in_the_start_call_with_no_length_is_billed_its_charge_on
     assert _spend(client, master_key_header) == (0.25, 0.0)
 
 
+def test_a_job_completed_in_the_start_call_with_only_inline_data_is_billed_once_and_served(
+    client: TestClient, master_key_header: dict[str, str], db_session_factory: Callable[[], Session]
+) -> None:
+    _per_second(client, master_key_header)
+    headers = _user_key(client, master_key_header)
+    inline = _job(status="completed", seconds=5, outputs=[VideoOutput(b64_data="aW5saW5l", mime_type="video/webm")])
+    assert _start(client, headers, inline, seconds=5).status_code == 200
+    asked = AsyncMock(return_value=inline)
+
+    with patch("gateway.api.routes.videos.aretrieve_video", new=asked):
+        read = client.get(f"{API_ROOT}/videos/video_abc", headers=headers)
+    with (
+        patch("gateway.api.routes.videos.aretrieve_video", new=asked),
+        patch("gateway.api.routes.videos.adownload_video", new=AsyncMock(return_value=b"webm")) as fetched,
+    ):
+        content = client.get(f"{API_ROOT}/videos/video_abc/content", headers=headers)
+
+    assert read.status_code == 200, read.text
+    assert content.status_code == 200, content.text
+    assert (content.headers["content-type"], content.content) == ("video/webm", b"webm")
+    assert fetched.call_args.args[1].b64_data == "aW5saW5l"
+    assert asked.await_count == 2, "the record keeps no inline bytes, so each read asks the provider that has them"
+    (row,) = _rows(db_session_factory, "/v1/videos/completed", expected=1)
+    assert row.cost == Decimal("0.5")
+    assert _spend(client, master_key_header) == (0.5, 0.0)
+
+
+def test_a_job_remembered_without_a_url_is_asked_for_again_after_billing(
+    client: TestClient, master_key_header: dict[str, str], db_session_factory: Callable[[], Session]
+) -> None:
+    _per_second(client, master_key_header)
+    headers = _user_key(client, master_key_header)
+    assert _start(client, headers, seconds=4).status_code == 200
+    inline = _job(status="completed", seconds=4, outputs=[VideoOutput(b64_data="aW5saW5l")])
+    assert _read(client, headers, inline).status_code == 200
+    (row,) = _rows(db_session_factory, "/v1/videos/completed", expected=1)
+    assert row.cost == Decimal("0.4")
+    asked = AsyncMock(return_value=inline)
+
+    with patch("gateway.api.routes.videos.aretrieve_video", new=asked):
+        second = client.get(f"{API_ROOT}/videos/video_abc", headers=headers)
+    with (
+        patch("gateway.api.routes.videos.aretrieve_video", new=asked),
+        patch("gateway.api.routes.videos.adownload_video", new=AsyncMock(return_value=b"mp4")) as fetched,
+    ):
+        content = client.get(f"{API_ROOT}/videos/video_abc/content", headers=headers)
+
+    assert second.status_code == 200, second.text
+    assert (content.status_code, content.content) == (200, b"mp4"), content.text
+    assert fetched.call_args.args[1].b64_data == "aW5saW5l"
+    assert len(_rows(db_session_factory, "/v1/videos/completed", expected=2, timeout=0.5)) == 1
+
+
 def test_a_failed_job_is_never_billed(
     client: TestClient, master_key_header: dict[str, str], db_session_factory: Callable[[], Session]
 ) -> None:
@@ -653,6 +709,96 @@ def test_a_provider_failure_on_retrieval_is_a_502(client: TestClient, master_key
     assert response.status_code == 502, response.text
 
 
+def test_a_job_returned_inline_once_the_provider_forgot_it_reads_from_its_record(
+    client: TestClient, master_key_header: dict[str, str], db_session_factory: Callable[[], Session]
+) -> None:
+    _per_second(client, master_key_header)
+    headers = _user_key(client, master_key_header)
+    inline = _job(status="completed", seconds=3, outputs=[VideoOutput(b64_data="AAAA")])
+    assert _start(client, headers, inline).status_code == 200
+    forgotten = AsyncMock(side_effect=InvalidRequestError("only the newest jobs in this process are retrievable"))
+
+    with patch("gateway.api.routes.videos.aretrieve_video", new=forgotten):
+        read = client.get(f"{API_ROOT}/videos/video_abc", headers=headers)
+    with (
+        patch("gateway.api.routes.videos.aretrieve_video", new=forgotten),
+        patch("gateway.api.routes.videos.adownload_video", new=AsyncMock()) as fetched,
+    ):
+        content = client.get(f"{API_ROOT}/videos/video_abc/content", headers=headers)
+
+    assert read.status_code == 200, read.text
+    assert (read.json()["status"], read.json()["seconds"]) == ("completed", 3)
+    assert content.status_code == 409, content.text
+    assert "no downloadable output" in content.json()["detail"]
+    fetched.assert_not_awaited()
+    (row,) = _rows(db_session_factory, "/v1/videos/completed", expected=1)
+    assert row.cost == Decimal("0.3")
+    assert forgotten.await_count == 2
+    assert _spend(client, master_key_header) == (0.3, 0.0)
+
+
+def test_the_content_of_a_completion_with_no_output_the_provider_still_holds_is_a_409_that_names_no_culprit(
+    client: TestClient, master_key_header: dict[str, str], db_session_factory: Callable[[], Session]
+) -> None:
+    _per_second(client, master_key_header)
+    headers = _user_key(client, master_key_header)
+    held = _job(status="completed", seconds=3, outputs=[])
+    assert _start(client, headers, held).status_code == 200
+
+    with (
+        patch("gateway.api.routes.videos.aretrieve_video", new=AsyncMock(return_value=held)),
+        patch("gateway.api.routes.videos.adownload_video", new=AsyncMock()) as fetched,
+    ):
+        content = client.get(f"{API_ROOT}/videos/video_abc/content", headers=headers)
+
+    assert content.status_code == 409, content.text
+    assert "no downloadable output" in content.json()["detail"]
+    assert "no longer holds" not in content.json()["detail"]
+    fetched.assert_not_awaited()
+    _rows(db_session_factory, "/v1/videos/completed", expected=1)
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (openai.InternalServerError, 502),
+        (openai.RateLimitError, 429),
+    ],
+)
+def test_a_provider_failure_after_an_inline_completion_is_not_read_as_the_record(
+    client: TestClient,
+    master_key_header: dict[str, str],
+    db_session_factory: Callable[[], Session],
+    failure: type[openai.APIStatusError],
+    expected: int,
+) -> None:
+    _per_second(client, master_key_header)
+    headers = _user_key(client, master_key_header)
+    inline = _job(status="completed", seconds=3, outputs=[VideoOutput(b64_data="AAAA")])
+    assert _start(client, headers, inline).status_code == 200
+    request = httpx2.Request("GET", "https://api.deepinfra.com/v1/inference/video_abc")
+    code = 503 if failure is openai.InternalServerError else 429
+    failed = convert_exception(
+        failure(f"Error code: {code} - busy", response=httpx2.Response(code, request=request), body=None), "deepinfra"
+    )
+
+    with patch("gateway.api.routes.videos.aretrieve_video", new=AsyncMock(side_effect=failed)):
+        read = client.get(f"{API_ROOT}/videos/video_abc", headers=headers)
+    with (
+        patch("gateway.api.routes.videos.aretrieve_video", new=AsyncMock(side_effect=failed)),
+        patch("gateway.api.routes.videos.adownload_video", new=AsyncMock()) as fetched,
+    ):
+        content = client.get(f"{API_ROOT}/videos/video_abc/content", headers=headers)
+
+    assert read.status_code == expected, read.text
+    assert content.status_code == expected, content.text
+    fetched.assert_not_awaited()
+    # The completion was billed in the start call, and a failed read neither bills it again nor reads as the record.
+    (row,) = _rows(db_session_factory, "/v1/videos/completed", expected=1, timeout=0.5)
+    assert row.cost == Decimal("0.3")
+    assert _spend(client, master_key_header) == (0.3, 0.0)
+
+
 # ---------------------------------------------------------------------------
 # The video itself
 # ---------------------------------------------------------------------------
@@ -681,6 +827,54 @@ def test_the_content_of_a_completed_job_is_served_in_its_media_type_and_bills_it
     (row,) = _rows(db_session_factory, "/v1/videos/completed", expected=1)
     assert row.cost == Decimal("0.3")
     assert _spend(client, master_key_header) == (0.3, 0.0)
+
+
+def test_a_remembered_address_that_expired_is_fetched_again_from_the_provider(
+    client: TestClient, master_key_header: dict[str, str]
+) -> None:
+    _per_second(client, master_key_header)
+    headers = _user_key(client, master_key_header)
+    stale_url = "https://cdn.example/stale.mp4"
+    stale = VideoOutput(url=stale_url)
+    assert _start(client, headers, _job(status="completed", seconds=3, outputs=[stale]), seconds=3).status_code == 200
+    fresh = VideoOutput(url="https://cdn.example/fresh.mp4")
+    expired = httpx.HTTPStatusError(
+        "400",
+        request=httpx.Request("GET", stale_url),
+        response=httpx.Response(400, request=httpx.Request("GET", stale_url)),
+    )
+    download = AsyncMock(side_effect=[expired, b"mp4", b"mp4"])
+    retrieve = AsyncMock(return_value=_job(status="completed", seconds=3, outputs=[fresh]))
+
+    with (
+        patch("gateway.api.routes.videos.aretrieve_video", new=retrieve),
+        patch("gateway.api.routes.videos.adownload_video", new=download),
+    ):
+        first = client.get(f"{API_ROOT}/videos/video_abc/content", headers=headers)
+        second = client.get(f"{API_ROOT}/videos/video_abc/content", headers=headers)
+
+    assert first.status_code == 200 and second.status_code == 200, (first.text, second.text)
+    assert [call.args[1].url for call in download.call_args_list] == [stale_url, fresh.url, fresh.url]
+    retrieve.assert_awaited_once()
+
+
+def test_a_remembered_address_the_provider_cannot_replace_keeps_the_download_failure(
+    client: TestClient, master_key_header: dict[str, str]
+) -> None:
+    _per_second(client, master_key_header)
+    headers = _user_key(client, master_key_header)
+    done = _job(status="completed", seconds=3, outputs=[VideoOutput(url="https://cdn.example/v.mp4")])
+    assert _start(client, headers, done, seconds=3).status_code == 200
+    download = AsyncMock(side_effect=RuntimeError("down"))
+
+    with (
+        patch("gateway.api.routes.videos.aretrieve_video", new=AsyncMock(side_effect=RuntimeError("forgotten"))),
+        patch("gateway.api.routes.videos.adownload_video", new=download),
+    ):
+        response = client.get(f"{API_ROOT}/videos/video_abc/content", headers=headers)
+
+    assert response.status_code == 502, response.text
+    download.assert_awaited_once()
 
 
 @pytest.mark.parametrize("job_status", ["queued", "in_progress", "failed"])
@@ -734,3 +928,151 @@ def test_a_key_lists_its_own_jobs_and_the_master_key_every_job(
     }
     assert {job["id"] for job in everything["data"]} == {"video_1", "video_2", "video_3"}
     assert [job["id"] for job in newest["data"]] == ["video_3"]
+
+
+# ---------------------------------------------------------------------------
+# A service key names its end users
+# ---------------------------------------------------------------------------
+
+
+def _service_key(client: TestClient, headers: dict[str, str], *, budget: float) -> tuple[str, dict[str, str]]:
+    """A service key for ``_OWNER``, billing the end users it names on a budget of their own."""
+    budget_row = client.post(f"{API_ROOT}/budgets", json={"max_budget": budget}, headers=headers)
+    assert budget_row.status_code == 200, budget_row.text
+    key = client.post(
+        f"{API_ROOT}/keys",
+        json={
+            "key_name": "svc-videos",
+            "user_id": _OWNER,
+            "is_service_key": True,
+            "end_user_budget_id": budget_row.json()["budget_id"],
+        },
+        headers=headers,
+    )
+    assert key.status_code == 200, key.text
+    return str(budget_row.json()["budget_id"]), {API_KEY_HEADER: f"Bearer {key.json()['key']}"}
+
+
+def test_a_service_keys_video_is_reserved_against_the_end_user_it_names(
+    client: TestClient, master_key_header: dict[str, str], db_session_factory: Callable[[], Session]
+) -> None:
+    _per_second(client, master_key_header)
+    end_user_budget, headers = _service_key(client, master_key_header, budget=1.0)
+
+    with held_reservations() as held:
+        response = _start(client, headers, seconds=4, user="customer-1")
+
+    assert response.status_code == 200, response.text
+    assert response.headers["Otari-End-User-Budget"] == end_user_budget
+    assert held == [Decimal("0.4")]
+    (row,) = _rows(db_session_factory, "/v1/videos", expected=1)
+    assert row.user_id != _OWNER
+    with db_session_factory() as db:
+        end_user = db.query(User).filter(User.user_id == row.user_id).one()
+        assert (end_user.parent_user_id, end_user.budget_id) == (_OWNER, end_user_budget)
+
+
+def test_an_end_user_budget_refuses_a_video_it_cannot_pay_for(
+    client: TestClient, master_key_header: dict[str, str]
+) -> None:
+    _per_second(client, master_key_header)
+    end_user_budget, headers = _service_key(client, master_key_header, budget=0.5)
+    job = _job()
+
+    with (
+        patch("gateway.api.routes.videos.avideo_generation", new=AsyncMock(return_value=job)) as started,
+        patch("gateway.api.routes.videos.AnyLLM.get_provider_class", return_value=_ServesVideo),
+    ):
+        response = client.post(
+            f"{API_ROOT}/videos",
+            json={"model": _MODEL, "prompt": "a cat", "user": "customer-1"},
+            headers=headers,
+        )
+
+    assert response.status_code == 403, response.text
+    assert response.headers["Otari-Error-Code"] == "budget_exceeded"
+    assert response.headers["Otari-End-User-Budget"] == end_user_budget
+    assert "budget" in response.json()["detail"].lower()
+    started.assert_not_awaited()
+
+
+def test_a_video_that_names_an_end_user_budget_without_an_end_user_is_refused(
+    client: TestClient, master_key_header: dict[str, str]
+) -> None:
+    _per_second(client, master_key_header)
+    end_user_budget, headers = _service_key(client, master_key_header, budget=1.0)
+
+    response = client.post(
+        f"{API_ROOT}/videos",
+        json={"model": _MODEL, "prompt": "a cat"},
+        headers={**headers, "Otari-End-User-Budget": end_user_budget},
+    )
+
+    assert response.status_code == 400, response.text
+    assert "Otari-End-User-Budget" in response.json()["detail"]
+
+
+def test_a_service_key_reads_the_job_it_started_for_an_end_user_and_bills_that_end_user(
+    client: TestClient, master_key_header: dict[str, str], db_session_factory: Callable[[], Session]
+) -> None:
+    _per_second(client, master_key_header)
+    _, headers = _service_key(client, master_key_header, budget=1.0)
+    other_budget = client.post(f"{API_ROOT}/budgets", json={"max_budget": 1.0}, headers=master_key_header)
+    assert other_budget.status_code == 200, other_budget.text
+    other = client.post(
+        f"{API_ROOT}/keys",
+        json={
+            "key_name": "svc-other",
+            "user_id": _OTHER,
+            "is_service_key": True,
+            "end_user_budget_id": other_budget.json()["budget_id"],
+        },
+        headers=master_key_header,
+    )
+    assert other.status_code == 200, other.text
+    other_headers = {API_KEY_HEADER: f"Bearer {other.json()['key']}"}
+    assert _start(client, headers, seconds=3, user="customer-1").status_code == 200
+    (started,) = _rows(db_session_factory, "/v1/videos", expected=1)
+    end_user_id = started.user_id
+    assert end_user_id != _OWNER
+
+    running = _read(client, headers, _job(status="in_progress"))
+    listed = client.get(f"{API_ROOT}/videos", headers=headers)
+    foreign = _read(client, other_headers, _job(status="in_progress"))
+    output = VideoOutput(url="https://cdn.example/v.mp4", mime_type="video/mp4")
+    done = _job(status="completed", seconds=3, outputs=[output])
+    with (
+        patch("gateway.api.routes.videos.aretrieve_video", new=AsyncMock(return_value=done)),
+        patch("gateway.api.routes.videos.adownload_video", new=AsyncMock(return_value=b"mp4")),
+    ):
+        content = client.get(f"{API_ROOT}/videos/video_abc/content", headers=headers)
+
+    assert running.status_code == 200, running.text
+    assert [job["id"] for job in listed.json()["data"]] == ["video_abc"]
+    assert foreign.status_code == 404, foreign.text
+    assert content.status_code == 200, content.text
+    (row,) = _rows(db_session_factory, "/v1/videos/completed", expected=1)
+    assert (row.user_id, row.cost) == (end_user_id, Decimal("0.3"))
+    assert _spend(client, master_key_header) == (0.0, 0.0)
+
+
+def test_a_service_key_lists_the_jobs_of_a_large_end_user_population(
+    client: TestClient, master_key_header: dict[str, str], db_session_factory: Callable[[], Session]
+) -> None:
+    """The owner's end users filter as a subquery, so their count never becomes statement parameters."""
+    _per_second(client, master_key_header)
+    _, headers = _service_key(client, master_key_header, budget=1.0)
+    assert _start(client, headers, user="customer-1").status_code == 200
+    assert _rows(db_session_factory, "/v1/videos", expected=1)
+    # More than PostgreSQL takes bind parameters in one statement.
+    with db_session_factory() as db:
+        db.add_all(
+            User(user_id=f"end-user-{index}", parent_user_id=_OWNER, external_id=f"customer-{index}")
+            for index in range(2, 40_002)
+        )
+        db.commit()
+
+    listed = client.get(f"{API_ROOT}/videos", headers=headers)
+
+    assert listed.status_code == 200, listed.text
+    assert [job["id"] for job in listed.json()["data"]] == ["video_abc"]

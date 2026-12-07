@@ -34,6 +34,7 @@ class NullBillingAdapter(BillingPort):
         billed: BilledModel | None,
         tools: frozenset[str],
         actor_user_id: uuid.UUID | None,
+        api_key_id: str | None = None,
     ) -> None:
         # Returns rather than raises: nothing is owed here, so no request is
         # ever refused for want of funds.
@@ -57,10 +58,10 @@ class NullBillingAdapter(BillingPort):
     async def file_allowance(self, *, organization_id: uuid.UUID, actor_user_id: uuid.UUID) -> FileAllowance | None:
         return None
 
-    async def hold(self, *, organization_id: uuid.UUID, amount: Decimal) -> None:
+    async def hold(self, *, organization_id: uuid.UUID, amount: Decimal, hold_id: str) -> None:
         return None
 
-    async def release_hold(self, *, organization_id: uuid.UUID, amount: Decimal) -> None:
+    async def release_hold(self, *, organization_id: uuid.UUID, amount: Decimal, hold_id: str) -> None:
         return None
 
     async def charge(
@@ -73,5 +74,6 @@ class NullBillingAdapter(BillingPort):
         description: str | None = None,
         actor_user_id: uuid.UUID | None = None,
         api_key_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> None:
         return None

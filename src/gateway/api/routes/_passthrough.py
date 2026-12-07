@@ -32,10 +32,11 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Any, Generic, Protocol, TypeVar
 
+import anyio
 from any_llm import LLMProvider
 from any_llm.exceptions import AnyLLMError, MissingApiKeyError, UnsupportedProviderError
 from fastapi import Depends, HTTPException, Request, Response, status
@@ -43,6 +44,7 @@ from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from gateway.api.deps import (
+    BudgetServiceDep,
     ContainerDep,
     billing_port_on,
     get_config,
@@ -68,7 +70,7 @@ from gateway.api.routes._pipeline import (
     request_started,
     throttle_early_rejection,
 )
-from gateway.core.config import REQUEST_ID_HEADER, GatewayConfig
+from gateway.core.config import END_USER_BUDGET_HEADER, REQUEST_ID_HEADER, GatewayConfig
 from gateway.core.database import DATABASE_ERRORS, describe_database_error, release_session
 from gateway.core.error_codes import (
     INSUFFICIENT_FUNDS,
@@ -84,6 +86,7 @@ from gateway.core.error_details import ProviderDetail
 from gateway.core.metered_pricing import BillableUsage, billable_usage, price_billable_usage
 from gateway.core.provider_params import SENSITIVE_PARAM_FIELDS
 from gateway.exceptions import TenancyError
+from gateway.exceptions.budget_exceptions import EndUserBudgetWithoutEndUserError
 from gateway.inflight import track_request
 from gateway.log_config import logger
 from gateway.model_labeling import relabel_model
@@ -99,11 +102,13 @@ from gateway.services.api_keys import (
     API_KEY_VALIDATION_FAILED_DETAIL,
     MASTER_KEY_USER_REQUIRED_DETAIL,
     USER_MISMATCH_DETAIL,
+    names_end_user,
     resolve_user_id,
 )
 from gateway.services.budgets import (
     ZERO,
     BudgetScopeRequest,
+    BudgetService,
     ReservationHandle,
     estimate_cost,
     estimate_tokens,
@@ -121,6 +126,7 @@ from gateway.services.inference import (
     ReportedUsage,
     UnknownDecisionProviderError,
     UpstreamFailure,
+    actor_user_id_for,
     admit_deployment_paid,
     billed_model,
     decision_body,
@@ -215,7 +221,7 @@ async def resolve_provider_by_name(
     *,
     port: ModelProviderPort,
     organization_id: uuid.UUID | None,
-    country_gate: CountryGate,
+    country_gate: CountryGate | None,
     workspace_id: uuid.UUID | None = None,
 ) -> tuple[LLMProvider, dict[str, Any], bool]:
     """Resolve a provider named on its own into (implementation, kwargs, deployment-paid).
@@ -231,7 +237,8 @@ async def resolve_provider_by_name(
     a master-key or cross-workspace call. A provider nothing declared is served
     on the deployment's own credential where one serves it, as the creation
     was. ``country_gate`` holds the call to the countries the provider serves,
-    as it held the creation.
+    as it held the creation; ``None`` holds nothing, for a worker settling a job
+    its creation already gated.
     """
     try:
         ensure_provider_country(config, country_gate, provider)
@@ -286,6 +293,32 @@ def hosted_credential_unusable(provider: str, exc: Exception) -> HTTPException:
     """The 502 for a port that failed to resolve a credential, logged by class: its message may carry a row."""
     logger.error("ModelProviderPort failed to resolve a credential for %s: %s", provider, describe_port_error(exc))
     return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=HOSTED_CREDENTIAL_UNUSABLE_DETAIL)
+
+
+async def resolve_passthrough_end_user(
+    raw_request: Request,
+    api_key: APIKey | None,
+    user: str | None,
+    *,
+    budgets: BudgetService,
+) -> tuple[str | None, str | None]:
+    """The billed end user and its budget for a request a service key sent naming one, else ``(None, None)``.
+
+    A service key is not governed by ``reject_user_mismatch``: anyone but its own
+    user names one of its owner's end users, which is found or created here on the
+    budget ``Otari-End-User-Budget`` names when it is new, as a completion request
+    does. A request naming that budget without naming an end user is refused.
+    """
+    if api_key is not None and user is not None and names_end_user(api_key, user):
+        end_user = await budgets.resolve_end_user(
+            api_key=api_key,
+            external_id=user,
+            requested_budget_id=raw_request.headers.get(END_USER_BUDGET_HEADER) or None,
+        )
+        return end_user.user_id, end_user.budget_id
+    if raw_request.headers.get(END_USER_BUDGET_HEADER):
+        raise EndUserBudgetWithoutEndUserError()
+    return None, None
 
 
 def resolve_passthrough_user_id(
@@ -343,6 +376,14 @@ class PassthroughOutcome(Generic[ResultT]):
     """What the request settled at, its meters and charge lines included, or ``None`` when it was not priced."""
     deployment_charge: DeploymentCharge | None = None
     """How a deployment-paid request is charged, for work the route settles after this call, or ``None``."""
+    held: Decimal = Decimal("0")
+    """What ``keep_hold`` left held on the organization's funds, which the caller now ends."""
+    hold_id: str = ""
+    """The name ``held`` is held under, which ends it."""
+
+
+# How long a deployment-paid call's hold may stay claimed: past any call this scaffold makes.
+CALL_HOLD = timedelta(minutes=15)
 
 
 async def run_passthrough(
@@ -356,6 +397,7 @@ async def run_passthrough(
     log_writer: LogWriter,
     model: str,
     user: str | None,
+    budgets: BudgetService,
     call_provider: Callable[[ResolvedProvider], Awaitable[ResultT]],
     lookup_pricing: bool = True,
     pricing_use_defaults: bool = True,
@@ -369,6 +411,7 @@ async def run_passthrough(
     reserve_before_resolve: bool = False,
     relabel: bool = True,
     price_facts: PriceFacts = NO_FACTS,
+    keep_hold: timedelta | None = None,
 ) -> PassthroughOutcome[ResultT]:
     """Run the shared pass-through scaffold around a single provider call.
 
@@ -390,6 +433,8 @@ async def run_passthrough(
         model: The raw request selector; used for the reservation and error
             text, while the resolved short name reaches the provider and logs.
         user: The request's ``user`` field, if any.
+        budgets: The request's budget service, which finds or creates the end
+            user a service key named.
         call_provider: Awaits the provider call for the resolved selector. An
             ``HTTPException`` or a domain error (a ``TenancyError``, which
             carries its own status) raised here, such as an upload size check,
@@ -431,6 +476,11 @@ async def run_passthrough(
             pricing resolve first (the pricing key is the resolved instance).
         relabel: Rewrite the result's ``model`` field to the configured alias
             the caller used, so responses do not echo the aliased target.
+        keep_hold: For a call whose cost is charged after it returns (a video
+            job): how long the deployment-paid hold on its estimate lasts. The
+            hold then outlives a successful call, in ``PassthroughOutcome.held``,
+            for the caller to end when it charges the job. Otherwise the hold
+            ends with the call.
 
     Returns:
         The provider result plus the resolved selector and rate-limit headers.
@@ -461,8 +511,19 @@ async def run_passthrough(
     # the spend write) and stamped on the usage row.
     budget_exempt = api_key is not None and api_key.exclude_from_budget
 
+    # A service key's limit is its owner's, shared by every end user it names, so
+    # the bucket is charged before the end user is resolved, as a completion
+    # request charges it (`_pipeline.py`), and never the end user's in its place.
+    end_user_named = names_end_user(api_key, user)
+    if end_user_named and api_key is not None:
+        rate_limit_info = await check_rate_limit(raw_request, str(api_key.user_id))
     try:
-        user_id = resolve_passthrough_user_id(auth_result, user, reject_mismatch=config.reject_user_mismatch)
+        end_user_id, end_user_budget_id = await resolve_passthrough_end_user(
+            raw_request, api_key, user, budgets=budgets
+        )
+        user_id = end_user_id or resolve_passthrough_user_id(
+            auth_result, user, reject_mismatch=config.reject_user_mismatch
+        )
     except HTTPException as exc:
         # Only the user/key mismatch (403) has a user to attribute the drop to;
         # see log_gateway_rejection for the rejections that deliberately do not
@@ -493,7 +554,10 @@ async def run_passthrough(
             )
         raise
 
-    rate_limit_info = await check_rate_limit(raw_request, user_id)
+    if not end_user_named:
+        rate_limit_info = await check_rate_limit(raw_request, user_id)
+    if response is not None and end_user_budget_id is not None:
+        response.headers[END_USER_BUDGET_HEADER] = end_user_budget_id
     # After the user and rate-limit checks, so a refused or throttled request
     # pays no adapter read, and before anything is reserved, so a failure or
     # cancellation in that read leaves no hold behind.
@@ -952,6 +1016,51 @@ async def run_passthrough(
             reservation, resolved, refused_rate.status_code, str(refused_rate.detail), **(refused_rate.headers or {})
         )
 
+    # The estimate is held on the organization's funds, so concurrent calls
+    # cannot all pass the deposit gate on the same money.
+    held = ZERO
+    # Names the call's hold and keys its charge, so a release or a settlement retried
+    # after a commit whose outcome is unknown lands once.
+    call_key = str(uuid.uuid4())
+    if deployment_charge is not None and estimate is not None:
+        try:
+            held = await deployment_charge.hold(estimate(pricing), lasts=keep_hold or CALL_HOLD, hold_id=call_key)
+        except InsufficientFundsError as exc:
+            raise await _refuse(
+                reservation,
+                resolved,
+                status.HTTP_402_PAYMENT_REQUIRED,
+                exc.public_message,
+                **error_headers(INSUFFICIENT_FUNDS, billing_url=exc.action_url),
+            ) from exc
+        except Exception as exc:
+            logger.error(
+                "BillingPort failed to hold a deployment-paid request's estimate: organization=%s: %s",
+                deployment_charge.organization_id,
+                describe_port_error(exc),
+            )
+            await db.rollback()
+            raise await _refuse(
+                reservation, resolved, status.HTTP_503_SERVICE_UNAVAILABLE, FUNDS_CHECK_UNAVAILABLE_DETAIL
+            ) from exc
+
+    async def _end_hold() -> None:
+        """End the call's hold before the commit that settles it. One that cannot be ended lapses."""
+        nonlocal held
+        if deployment_charge is None or held <= 0:
+            return
+        amount, held = held, ZERO
+        try:
+            async with db.begin_nested():
+                await deployment_charge.release(amount, hold_id=call_key)
+        except Exception as exc:
+            logger.error(
+                "Could not end a hold of %s on organization %s; it stays claimed until it lapses: %s",
+                amount,
+                deployment_charge.organization_id,
+                describe_port_error(exc),
+            )
+
     # Already resolved above (needed there for organization-scoped provider
     # credentials); reused here rather than re-derived, since it is fixed for
     # the whole request either way.
@@ -994,7 +1103,15 @@ async def run_passthrough(
     # is the last statement on the request session and nothing commits it. An
     # image generation or a long transcription outlasts a completion, so this
     # path reaches the pool ceiling sooner rather than later.
-    await release_session(db)
+    if not await release_session(db) and held > 0:
+        # A commit that raised may still have landed, so the hold is ended by its name either way.
+        logger.error(
+            "Could not commit a deployment-paid call's hold: organization=%s request_id=%s",
+            deployment_charge.organization_id if deployment_charge is not None else None,
+            request_id,
+        )
+        await _end_hold()
+        raise await _refuse(reservation, resolved, status.HTTP_503_SERVICE_UNAVAILABLE, FUNDS_CHECK_UNAVAILABLE_DETAIL)
 
     track_request(
         raw_request,
@@ -1008,7 +1125,38 @@ async def run_passthrough(
     )
 
     # Set once the provider has answered, so a later settlement failure is not counted as a failed attempt.
+    async def _owed_after_served(exc: Exception) -> Decimal | None:
+        """What a call the provider served owes when settling it failed: its price, else its estimate.
+
+        The provider billed the call, so it is not refunded. Nothing commits between
+        the call and its settlement, so what the settlement wrote before failing is
+        rolled back and the hold restored, for the failure path to end and charge
+        once. A call billed when its job completes owes nothing here.
+        """
+        nonlocal held
+        if billing.bills_on_completion:
+            return None
+        owed = cost if cost is not None else (estimate(pricing) if estimate is not None else None)
+        logger.error(
+            "Settling a served call to %s:%s failed, so it is charged %s: %s",
+            resolved.instance,
+            resolved.model,
+            owed,
+            type(exc).__name__,
+        )
+        try:
+            await db.rollback()
+        except DATABASE_ERRORS as rollback_error:
+            logger.warning("Could not roll back a failed settlement: %s", describe_database_error(rollback_error))
+        held = call_hold
+        return owed if owed is not None and owed > 0 else None
+
     served = False
+    # Whether the writer took the success row, which carries the cost and cannot be retracted.
+    published = False
+    cost: Decimal | None = None
+    # What the call holds, restored if a failed settlement's rollback undoes the release.
+    call_hold = held
     try:
         require_declared_credential(config, resolved.instance, resolved.provider, resolved.kwargs)
         result = await call_provider(resolved)
@@ -1041,6 +1189,8 @@ async def run_passthrough(
             if charge.meters:
                 usage_log.billing_meters, usage_log.pricing_breakdown = dict(charge.meters), charge.lines
 
+        if keep_hold is None:
+            await _end_hold()
         if deployment_charge is not None:
             await deployment_charge.settle(
                 cost,
@@ -1049,6 +1199,7 @@ async def run_passthrough(
                 description=f"{resolved.instance}:{resolved.model}",
                 expects_cost=not billing.bills_on_completion,
                 savepoint=db.begin_nested,
+                key=call_key,
             )
         record_attempt(
             resolved.instance,
@@ -1060,7 +1211,7 @@ async def run_passthrough(
             ttft_ms=None,
             completion_tokens=usage_log.completion_tokens,
         )
-        await log_writer.put(usage_log)
+        published = await log_writer.put(usage_log)
         # The measured total, so a token ceiling counts this endpoint's traffic.
         # These paths hold no token estimate at admission (the estimate callback is
         # priced in dollars), so a token cap refuses them once it is exhausted
@@ -1073,6 +1224,7 @@ async def run_passthrough(
         )
 
     except (HTTPException, TenancyError):
+        await _end_hold()
         await refund_reservation(db, reservation)
         raise
     except Exception as e:
@@ -1098,8 +1250,26 @@ async def run_passthrough(
                 ttft_ms=None,
                 completion_tokens=None,
             )
-        await log_writer.put(failed_row)
-        await refund_reservation(db, reservation)
+        owed = await _owed_after_served(e) if served else None
+        if not published:
+            if owed:
+                failed_row.cost = owed
+            await log_writer.put(failed_row)
+        await _end_hold()
+        if owed:
+            if deployment_charge is not None:
+                await deployment_charge.settle(
+                    owed,
+                    tools=NO_TOOLS,
+                    model=resolved.model,
+                    description=f"{resolved.instance}:{resolved.model}",
+                    expects_cost=True,
+                    savepoint=db.begin_nested,
+                    key=call_key,
+                )
+            await reconcile_reservation(db, reservation, owed, actual_tokens=0)
+        else:
+            await refund_reservation(db, reservation)
 
         missing = missing_credential(e)
         if missing is not None:
@@ -1136,6 +1306,8 @@ async def run_passthrough(
         ) from e
 
     headers = rate_limit_headers(rate_limit_info) if rate_limit_info else {}
+    if end_user_budget_id is not None:
+        headers[END_USER_BUDGET_HEADER] = end_user_budget_id
     if response is not None:
         for key, value in headers.items():
             response.headers[key] = value
@@ -1154,6 +1326,8 @@ async def run_passthrough(
         cost=cost,
         charge=charge,
         deployment_charge=deployment_charge,
+        held=held,
+        hold_id=call_key,
     )
 
 
@@ -1280,10 +1454,15 @@ class DecisionCall(Protocol[ResultT]):
 
 @dataclass(frozen=True)
 class _Funding:
-    """A deployment-paid call's hold on the billing port, and whose funds it is on."""
+    """A deployment-paid call's hold on the billing port, and whose funds it is on.
+
+    ``hold`` is zero when nothing could be estimated, and nothing is held.
+    ``bounded`` caps the charge at the hold, for a price quoted before the call.
+    """
 
     organization_id: uuid.UUID
     hold: Decimal
+    bounded: bool = True
 
 
 def decision_status_error(status_code: int | None) -> HTTPException:
@@ -1373,6 +1552,7 @@ async def run_decision(
     config: GatewayConfig,
     log_writer: LogWriter,
     billing: BillingPort,
+    budgets: BudgetService,
     selector: str,
     user: str | None,
     prompt_chars: int,
@@ -1387,6 +1567,9 @@ async def run_decision(
     is configured, otherwise from the charge the call reports, which only OpenRouter does.
     A call whose quote names a price of its own is deployment-paid instead: that price is
     held and charged through ``billing`` as well as the budgets, and no rate is looked up.
+    A ``decision_providers`` entry runs on the deployment's own key, so a call on one
+    made for an organization is deployment-paid too: it must find funds, its estimate
+    is held, and its priced cost is charged through ``billing``.
     """
     started_at = time.monotonic()
     request_id = str(uuid.uuid4())
@@ -1397,8 +1580,18 @@ async def run_decision(
     workspace_id = await resolve_workspace_id(db, api_key)
     organization_id = await organization_for_workspace_id(db, workspace_id)
 
+    # A service key's limit is its owner's, shared by every end user it names, so
+    # the bucket is charged before the end user is resolved, as ``run_passthrough`` does.
+    end_user_named = names_end_user(api_key, user)
+    if end_user_named and api_key is not None:
+        rate_limit_info = await check_rate_limit(raw_request, str(api_key.user_id))
     try:
-        user_id = resolve_passthrough_user_id(auth_result, user, reject_mismatch=config.reject_user_mismatch)
+        end_user_id, end_user_budget_id = await resolve_passthrough_end_user(
+            raw_request, api_key, user, budgets=budgets
+        )
+        user_id = end_user_id or resolve_passthrough_user_id(
+            auth_result, user, reject_mismatch=config.reject_user_mismatch
+        )
     except HTTPException as exc:
         # As in run_passthrough: only the mismatch has a user to attribute the refusal to.
         if (
@@ -1422,7 +1615,10 @@ async def run_decision(
             )
         raise
 
-    rate_limit_info = await check_rate_limit(raw_request, user_id)
+    if not end_user_named:
+        rate_limit_info = await check_rate_limit(raw_request, user_id)
+    if end_user_budget_id is not None:
+        response.headers[END_USER_BUDGET_HEADER] = end_user_budget_id
 
     async def log_rejection(detail: str, *, row_model: str, row_provider: str | None, status_code: int) -> None:
         await log_gateway_rejection(
@@ -1468,26 +1664,35 @@ async def run_decision(
     if quote.charge is None:
         # A decisions model is not in the community pricing dataset, which could
         # only produce a false match on the bare model name.
+        # With an organization the call is deployment-paid, so no override it wrote prices it.
         pricing = await find_model_pricing(
-            db, provider_name, model, use_defaults=False, organization_id=organization_id
+            db,
+            provider_name,
+            model,
+            use_defaults=False,
+            organization_id=organization_id,
+            deployment_paid=organization_id is not None,
         )
     elif organization_id is None:
         # Deployment-paid, and nobody to bill: refused before anything is held.
         no_organization_detail = _DECISION_NO_ORGANIZATION_DETAIL
         await log_rejection(no_organization_detail, row_model=model, row_provider=provider_name, status_code=402)
         raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail=no_organization_detail)
+    estimated = (
+        quote.charge
+        if quote.charge is not None
+        else estimate_cost(
+            pricing,
+            prompt_chars=prompt_chars,
+            max_output_tokens=None,
+            default_output_tokens=default_output_tokens,
+        )
+    )
     try:
         reservation = await reserve_budget(
             db,
             user_id,
-            quote.charge
-            if quote.charge is not None
-            else estimate_cost(
-                pricing,
-                prompt_chars=prompt_chars,
-                max_output_tokens=None,
-                default_output_tokens=default_output_tokens,
-            ),
+            estimated,
             estimated_tokens=estimate_tokens(
                 prompt_chars=prompt_chars,
                 max_output_tokens=None,
@@ -1526,30 +1731,66 @@ async def run_decision(
         )
 
     funding: _Funding | None = None
+    # Names the decision's hold and keys its charge, so settling it again after a
+    # commit whose outcome is unknown releases and charges it once.
+    call_key = str(uuid.uuid4())
     if quote.charge is not None and organization_id is not None:
         funding = _Funding(organization_id=organization_id, hold=quote.charge)
         try:
-            await billing.hold(organization_id=funding.organization_id, amount=funding.hold)
+            await billing.hold(organization_id=funding.organization_id, amount=funding.hold, hold_id=call_key)
         except InsufficientFundsError as exc:
             await refund_reservation(db, reservation)
             await log_rejection(exc.public_message, row_model=model, row_provider=provider_name, status_code=402)
             raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail=exc.public_message) from exc
+    elif organization_id is not None:
+        funding = _Funding(organization_id=organization_id, hold=max(estimated, ZERO), bounded=False)
+        try:
+            await billing.apply_due_credit(organization_id=organization_id)
+            await billing.require_funds_on_deposit(
+                organization_id=organization_id,
+                billed=None,
+                tools=frozenset(),
+                actor_user_id=actor_user_id_for(user_id),
+                api_key_id=api_key_id,
+            )
+            if funding.hold > 0:
+                await billing.hold(organization_id=organization_id, amount=funding.hold, hold_id=call_key)
+        except InsufficientFundsError as exc:
+            await refund_reservation(db, reservation)
+            await log_rejection(exc.public_message, row_model=model, row_provider=provider_name, status_code=402)
+            raise HTTPException(
+                status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                detail=exc.public_message,
+                headers=error_headers(INSUFFICIENT_FUNDS, billing_url=exc.action_url),
+            ) from exc
+        except Exception as exc:
+            logger.error(
+                "BillingPort failed to admit a decision: organization=%s: %s",
+                organization_id,
+                describe_port_error(exc),
+            )
+            await db.rollback()
+            await refund_reservation(db, reservation)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=FUNDS_CHECK_UNAVAILABLE_DETAIL
+            ) from exc
 
     async def undo() -> None:
         """Give back what the request holds: the billing hold, then the budget reservation.
 
         The session is rolled back first. The port commits nothing, so whatever
-        it wrote before the failure (a release that raised midway, a charge the
-        request will not keep) goes with the rollback, and the release here
-        starts from the hold as it was committed and lands in the refund's
-        commit. The refund runs even when the release fails, and a hold still
-        claimed after that is logged for releasing by hand.
+        it wrote before the failure goes with the rollback, and the release here
+        lands in the refund's commit; one already released lands nothing. The
+        refund runs even when the release fails, and a hold still claimed after
+        that is logged for releasing by hand.
         """
         await db.rollback()
         try:
-            if funding is not None:
+            if funding is not None and funding.hold > 0:
                 try:
-                    await billing.release_hold(organization_id=funding.organization_id, amount=funding.hold)
+                    await billing.release_hold(
+                        organization_id=funding.organization_id, amount=funding.hold, hold_id=call_key
+                    )
                 except BaseException:
                     logger.exception(
                         "The hold of %s on organization %s is still claimed; release it by hand",
@@ -1574,12 +1815,31 @@ async def run_decision(
             endpoint=DECISIONS_ENDPOINT,
             latency_ms=_elapsed_ms(started_at),
             counts_toward_budget=not budget_exempt,
+            deployment_paid=funding is not None,
             request_group_id=request_id,
             **outcome,
         )
 
     # As in run_passthrough: nothing else runs on the session before settlement.
-    await release_session(db)
+    if not await release_session(db) and funding is not None and funding.hold > 0:
+        # A commit that raised may still have landed, so the hold is ended by its name either way.
+        logger.error(
+            "Could not commit a decision's hold: organization=%s request_id=%s", funding.organization_id, request_id
+        )
+        try:
+            await billing.release_hold(organization_id=funding.organization_id, amount=funding.hold, hold_id=call_key)
+        except Exception as exc:
+            logger.error(
+                "Could not end a decision's hold of %s on organization %s; it stays claimed until it lapses: %s",
+                funding.hold,
+                funding.organization_id,
+                describe_port_error(exc),
+            )
+        await refund_reservation(db, reservation)
+        await log_rejection(
+            FUNDS_CHECK_UNAVAILABLE_DETAIL, row_model=model, row_provider=provider_name, status_code=503
+        )
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=FUNDS_CHECK_UNAVAILABLE_DETAIL)
     track_request(
         raw_request,
         endpoint=DECISIONS_ENDPOINT,
@@ -1591,6 +1851,61 @@ async def run_decision(
 
     try:
         outcome = await call.dispatch()
+    except DecisionCallError as exc:
+        await log_writer.put(
+            usage_row(status="error", error_message=stored_error_message(str(exc)), status_code=exc.logged_status)
+        )
+        await undo()
+        logger.error("Decision failed for %s:%s: %s", provider_name, model, exc)
+        raise exc.response from exc
+    except BaseException:
+        await undo()
+        raise
+
+    # Set once the writer has the row, so settling again never publishes a second priced one.
+    published = False
+
+    async def settle(row: UsageLog, cost: Decimal | None) -> None:
+        """End the hold, charge, record and settle the budget, whose commit lands them all.
+
+        The release and the charge land once however often it runs, keyed by
+        ``call_key``, and so does the budget's settlement where the request holds
+        a reservation row; a request with none has its spend counted again.
+        """
+        nonlocal published
+        if funding is not None:
+            if funding.hold > 0:
+                await billing.release_hold(
+                    organization_id=funding.organization_id, amount=funding.hold, hold_id=call_key
+                )
+            if cost is None:
+                logger.warning(
+                    "Decision on %s:%s settled with no price; organization %s is not charged (request_id=%s)",
+                    provider_name,
+                    model,
+                    funding.organization_id,
+                    request_id,
+                )
+            await billing.charge(
+                organization_id=funding.organization_id,
+                amount=cost if cost is not None else ZERO,
+                # A decision is priced by the service that answers it, not by a model's rates.
+                billed=None,
+                tools=NO_TOOLS,
+                description=f"{provider_name}:{model}",
+                api_key_id=api_key_id,
+                idempotency_key=call_key,
+            )
+        if not published:
+            published = await log_writer.put(row)
+        await reconcile_reservation(
+            db,
+            reservation,
+            cost if cost is not None else 0.0,
+            actual_tokens=outcome.input_tokens + outcome.output_tokens,
+        )
+
+    try:
         row = usage_row(
             status="success",
             prompt_tokens=outcome.input_tokens,
@@ -1612,7 +1927,7 @@ async def run_decision(
         elif quote.charge is not None:
             cost = quote.charge
         row.cost = cost
-        if funding is not None:
+        if funding is not None and funding.bounded:
             # The port bounds a charge by its hold, so a figure past the quote is charged as the quote.
             if cost is not None and cost > funding.hold:
                 logger.warning(
@@ -1620,44 +1935,40 @@ async def run_decision(
                 )
             cost = funding.hold if cost is None else min(cost, funding.hold)
             row.cost = cost
-            # The hold ends before the charge, and both before the budget settles,
-            # whose commit is what lands them: the request session is closed
-            # without one. A failure at any step leaves the earlier steps
-            # uncommitted for ``undo`` to roll back, and the reservation active
-            # for its refund, where a charge that failed after settlement would
-            # find nothing to undo and go uncharged.
-            await billing.release_hold(organization_id=funding.organization_id, amount=funding.hold)
-            try:
-                await billing.charge(
-                    organization_id=funding.organization_id,
-                    amount=cost,
-                    # A decision is priced by the service that answers it, not by a model's rates.
-                    billed=None,
-                    tools=NO_TOOLS,
-                    description=f"{provider_name}:{model}",
-                    api_key_id=api_key_id,
-                )
-            except Exception:
-                logger.exception(
-                    "Charge for %s:%s failed after the call was served; it goes unanswered", provider_name, model
-                )
-                raise
-        await log_writer.put(row)
-        await reconcile_reservation(
-            db,
-            reservation,
-            cost if cost is not None else 0.0,
-            actual_tokens=outcome.input_tokens + outcome.output_tokens,
-        )
-    except DecisionCallError as exc:
-        await log_writer.put(
-            usage_row(status="error", error_message=stored_error_message(str(exc)), status_code=exc.logged_status)
-        )
-        await undo()
-        logger.error("Decision failed for %s:%s: %s", provider_name, model, exc)
-        raise exc.response from exc
     except BaseException:
-        # Cancellation, a failed release, charge or settlement, or an unexpected error.
+        await undo()
+        raise
+    try:
+        await settle(row, cost)
+    except Exception as exc:
+        # The provider answered and billed the call, so it is settled again rather
+        # than undone. The port commits nothing, so the rollback takes whatever the
+        # failed attempt wrote, and a commit that landed before it raised makes the
+        # second settlement land nothing.
+        logger.error(
+            "Settling a served decision on %s:%s failed (%s); settling it again",
+            provider_name,
+            model,
+            type(exc).__name__,
+        )
+        # Shielded, so a cancellation cannot stop the request between its two
+        # settlements with its hold claimed and nothing charged.
+        with anyio.CancelScope(shield=True):
+            try:
+                await db.rollback()
+                await settle(row, cost)
+            except BaseException as retry_error:
+                logger.error(
+                    "Charge for %s:%s failed after the call was served; it goes unanswered: %s",
+                    provider_name,
+                    model,
+                    describe_database_error(retry_error)
+                    if isinstance(retry_error, DATABASE_ERRORS)
+                    else type(retry_error).__name__,
+                )
+                await undo()
+                raise
+    except BaseException:
         await undo()
         raise
 
@@ -1677,6 +1988,7 @@ class DecisionScaffold:
     config: GatewayConfig
     log_writer: LogWriter
     billing: BillingPort
+    budgets: BudgetService
 
     async def run(
         self,
@@ -1721,6 +2033,7 @@ class DecisionScaffold:
             config=self.config,
             log_writer=self.log_writer,
             billing=self.billing,
+            budgets=self.budgets,
             selector=selector,
             user=user,
             prompt_chars=prompt_chars,
@@ -1734,6 +2047,7 @@ def get_decision_scaffold(
     config: Annotated[GatewayConfig, Depends(get_config)],
     log_writer: Annotated[LogWriter, Depends(get_log_writer)],
     container: ContainerDep,
+    budgets: BudgetServiceDep,
 ) -> DecisionScaffold:
     """Build the decisions scaffold on the request's session.
 
@@ -1742,4 +2056,10 @@ def get_decision_scaffold(
     call's wallet entries have to land in the transaction its usage row and
     budget settlement do.
     """
-    return DecisionScaffold(db=db, config=config, log_writer=log_writer, billing=container.resolve(BillingPort, db))
+    return DecisionScaffold(
+        db=db,
+        config=config,
+        log_writer=log_writer,
+        billing=container.resolve(BillingPort, db),
+        budgets=budgets,
+    )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Collection, Sequence
 from contextlib import aclosing
@@ -49,6 +50,7 @@ DefaultWorkspace = Callable[[], Awaitable[uuid.UUID]]
 # to outlast the slowest write a deployment will accept, because a row younger
 # than this may still be receiving its bytes.
 _PENDING_GRACE = timedelta(hours=1)
+_OUTPUT_AVAILABILITY_TIMEOUT_SECONDS = 1.0
 
 
 @dataclass(frozen=True)
@@ -378,6 +380,19 @@ class FileService:
         async with self._uow:
             return await self._files.existing_ids(file_ids)
 
+    async def available_output_ids(
+        self, file_ids: Collection[str], *, user_id: str, workspace_id: uuid.UUID
+    ) -> set[str] | None:
+        """Return live output IDs, or `None` if availability could not be checked."""
+        try:
+            async with asyncio.timeout(_OUTPUT_AVAILABILITY_TIMEOUT_SECONDS), self._uow:
+                return await self._files.available_ids(file_ids, user_id=user_id, workspace_id=workspace_id)
+        except DATABASE_ERRORS as exc:
+            logger.warning("Could not check provider file availability: %s", describe_database_error(exc))
+        except Exception as exc:  # noqa: BLE001 - an availability check must not fail the reply
+            logger.warning("Could not check provider file availability: %s", type(exc).__name__)
+        return None
+
     async def store_produced(self, output: NewOutput, chunks: AsyncIterator[bytes]) -> int:
         """Store a produced file's bytes under ``output.file_id``, and return the size served.
 
@@ -479,18 +494,26 @@ class FileService:
     async def sweep(self, *, batch_size: int, after: tuple[datetime, str] | None = None) -> SweepBatch:
         """Delete expired, revoked and abandoned bytes between short database transactions."""
         now = datetime.now(UTC)
+        pending_before = now - _PENDING_GRACE
         async with self._uow:
-            await self._copies.remove_stale_pending(pending_before=now - _PENDING_GRACE, limit=batch_size)
+            await self._copies.remove_stale_pending(pending_before=pending_before, limit=batch_size)
             await self._copies.remove_expired(expired_before=now, limit=batch_size)
-            records = await self._files.reclaimable(
-                batch_size=batch_size, pending_before=now - _PENDING_GRACE, after=after
-            )
-            candidates = [(record.id, record.storage_ref, record.created_at) for record in records]
+            records = await self._files.reclaimable(batch_size=batch_size, pending_before=pending_before, after=after)
             # Claimed in the block that selected them, so a write that completes
             # after this point is refused rather than served bytes about to go.
-            await self._files.claim([file_id for file_id, _, _ in candidates], now)
+            # A row an upload landed in the meantime is no longer one the claim
+            # takes: its bytes are in the store and it is served.
+            selected = [(record.id, record.pending_since, record.deleted_at) for record in records]
+            claimed = await self._files.claim(selected, now, pending_before=pending_before)
+            # Read inside the block: after it commits, a row's attributes are
+            # no longer loaded.
+            candidates = [(record.id, record.storage_ref) for record in records if record.id in claimed]
+            # The scan moves past every row it selected, claimed or not, so one an
+            # upload took back neither ends the pass early nor is selected again.
+            cursor = (records[-1].created_at, records[-1].id) if records else None
+            seen = len(records)
         reclaimed: list[str] = []
-        for file_id, storage_ref, _ in candidates:
+        for file_id, storage_ref in candidates:
             try:
                 if storage_ref is not None:
                     await self._file_store.delete(storage_ref)
@@ -506,8 +529,7 @@ class FileService:
             async with self._uow:
                 await self._files.remove_all(reclaimed)
             logger.info("File sweep reclaimed %d file(s)", len(reclaimed))
-        cursor = (candidates[-1][2], candidates[-1][0]) if candidates else None
-        return SweepBatch(reclaimed=len(reclaimed), seen=len(candidates), cursor=cursor)
+        return SweepBatch(reclaimed=len(reclaimed), seen=seen, cursor=cursor)
 
     async def _abandon(self, record: FileObject) -> None:
         """Give back a reservation whose file will never be served, best effort.
@@ -538,13 +560,14 @@ class FileService:
             FileStorageError: the file is not served, because its reservation
                 would not change or was reclaimed while the bytes were written.
         """
+        served = True
         try:
             async with self._uow:
-                stamped = await self._files.mark_stored(record, size)
+                served = await self._files.mark_stored(record, size)
         except DATABASE_ERRORS as exc:
             logger.error("Failed to record the stored bytes of file %s: %s", record.id, exc)
             raise FileStorageError(f"Could not record the file {record.id}") from exc
-        if not stamped:
+        if not served:
             logger.warning("File %s was reclaimed while its bytes were being written", record.id)
             await self._abandon(record)
             raise FileStorageError(f"Could not record the file {record.id}")
