@@ -283,7 +283,8 @@ The answer names the record in `decision_id`.
 
 A harness can then say what the subagent consumed, through
 `PUT /api/v1/routing/decisions/{decision_id}/outcome`: the token counts it
-holds, one line per model. Otari prices those tokens twice from its own rates,
+holds, one line per model. The Claude Code plugin and pi-otari both do,
+pi-otari in releases newer than 0.8.0. Otari prices those tokens twice from its own rates,
 at the models the subagent ran on and at the model it would have started on
 without the recommendation (the model the caller asked for, else the
 parent's), and keeps both amounts with the record. They are an estimate: the
@@ -292,28 +293,42 @@ different model would not have used exactly the same tokens.
 
 The **Savings** tab of the dashboard's Routing page adds these up for a
 window: what the routed subagents would have cost, what they did cost, and the
-difference less what the recommendations themselves cost. It reads the
-workspace selected in the dashboard, or the one Activity showed when opened from
-Activity's **See router savings**, which for an owner or admin is any
-workspace of the organization and for anyone else one they belong to, and
-**Just me** narrows it to the reader's own subagents. Three things keep the figure
-honest. Every recommendation's cost comes off, also one whose subagent never
-reported or could not be priced, so a saving can be negative. An outcome with
-no price on either side is shown as not priced and left out of the money. And
-the baseline assumes a subagent with no model asked for would have run on the
-parent's, which reads high for a subagent type that sets a model of its own.
+difference less what the recommendations themselves cost. The saving rate
+leads: the difference as a share of the baseline, beside what was spent and
+what the baseline would have cost. It reads the workspace selected in the
+dashboard, or the one Activity showed when opened from Activity's **See router
+savings**, which for an owner or admin is any workspace of the organization
+and for anyone else one they belong to, and **Just me** narrows it to the
+reader's own subagents. The breakdown of it is one list of subagent types and
+one of model switches, and the switches leave out a subagent that ran on the
+model it would have started on: its saving is the part of its work that ran on
+a cheaper model, not a change of model. Three things keep the figure honest.
+Every recommendation's cost comes off, also one whose subagent never reported
+or could not be priced, so a saving can be negative. An outcome with no price
+on either side is shown as not priced and left out of the money. And the
+baseline assumes a subagent with no model asked for would have run on the
+parent's, which reads high for a subagent type that sets a model of its own
+unless the harness names that model as the one asked for. pi-otari does, in
+releases newer than 0.8.0, where pi-subagents can say which model the subagent
+type is set to; where it cannot, the baseline is the parent's model again.
 
 The harness that asks picks the candidates: Claude Code chooses among
 `agent_recommender_candidates`, its own `haiku`, `sonnet` and `opus` aliases by
 default, and pi, through [pi-otari](https://github.com/mozilla-ai/pi-otari),
-among the Otari model ids it sends with the request. Either way the
+among the models it sends with the request. It names each one as a request
+would: by its catalog ID (`moonshotai/kimi-k3`), which is what `GET /models`
+lists, or pinned to a provider (`deepinfra:moonshotai/Kimi-K3`). A bare name
+with no vendor is refused, so a model the catalog lists under one is not yet a
+candidate. An outcome on
+a catalog ID is priced at the offering a request by that ID tries first. Either way the
 recommendation is billed to the caller, and nothing else is dispatched: the
 harness runs the subagent with its own provider credentials.
 
 The fields and errors are in the
-[API reference](api-reference.md#routing-recommendations), and the Claude Code
+[API reference](api-reference.md#routing-recommendations), the Claude Code
 plugin that asks is in the
-[Claude Code guide](claude-code.md#let-otari-choose-a-subagents-model).
+[Claude Code guide](claude-code.md#let-otari-choose-a-subagents-model), and
+pi's extension is in the [pi guide](pi.md#what-else-it-does).
 
 ### Subagent routers
 
@@ -487,7 +502,7 @@ that model directly would.
 | refused image content the request carries, in wording Otari recognizes | `unsupported_content` |
 | failed to produce output matching the requested JSON schema (Groq's `json_validate_failed`) | `structured_output_failed`. Sending the request again may succeed. |
 | refused the request as too large (413) | `413 request_too_large`. Shrink the request; sending it again unchanged does not help. |
-| refused a parameter the request carries (such as `response_format` on a model with no JSON mode), as named by Otari's provider library | `unsupported_parameter`, with `detail` naming the parameters. A parameter a provider refuses with its own 400 counts as an ordinary rejection. |
+| refused a parameter the request carries (such as `response_format` on a model with no JSON mode), as named by Otari's provider library | `unsupported_parameter`, with `detail` naming the parameters. A parameter a provider refuses with its own 400 counts as an ordinary rejection. `prompt_cache_key` is never the reason: it is a cache hint, so a candidate whose provider has none is sent the request without it. |
 | did not know the model (404) | `502` |
 | timed out | `504`, `All upstream providers timed out` |
 | failed, the last by timing out and an earlier one in another way | `504`, `detail` saying the last candidate timed out and how many earlier ones refused the request, timed out, or failed for another reason. A refusal is a failure that would answer `400` or `413` again, so `structured_output_failed` and a provider rejecting Otari's own credential are counted as failing for another reason. |

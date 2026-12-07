@@ -120,7 +120,7 @@ the corresponding startup value after the database is available.
 | `provider_request_timeout_seconds` | How long a non-streaming provider call may take, in seconds. Defaults to 600. Connecting stays capped at 5 seconds for providers whose SDK separates the two (Anthropic, OpenAI and OpenAI-compatible, Groq, Cerebras, Together); Bedrock, Gemini, Vertex AI, Mistral and Cohere apply the value as a whole. Without it, Anthropic's SDK refuses a non-streaming request with a large `max_tokens`. Providers with no per-request timeout, and a provider whose `client_args` sets its own `timeout`, keep their client's timeout. |
 | `tinfoil_max_output_tokens` | The most a request through the [Tinfoil relay](private-inference-with-tinfoil.md) may generate, which the enclave enforces and Otari holds budget for. Defaults to 16384. A client may ask for less with `X-Tinfoil-Max-Output-Tokens`. |
 | `tinfoil_max_request_bytes` | The largest encrypted request body the Tinfoil relay accepts, in bytes. Defaults to 8 MiB. Otari holds a token of budget per byte, so this also bounds one request's hold. |
-| `tinfoil_connect_timeout_seconds` | How long the Tinfoil relay waits to connect to an enclave. Defaults to 10. |
+| `tinfoil_connect_timeout_seconds` | How long the Tinfoil relay waits to connect to an enclave. Defaults to 30: Tinfoil can take over 10 seconds to accept a connection. |
 | `tinfoil_read_timeout_seconds` | How long the Tinfoil relay waits for an enclave's next bytes before treating its answer as cut off. Defaults to 600; a model that thinks before answering sends nothing for a while. |
 | `tinfoil_usage_grace_seconds` | How long the Tinfoil relay keeps reading an answer its client stopped reading, so a usage report about to arrive settles the request on what it used rather than its whole hold. Defaults to 2. |
 | `enable_metrics` | Serve Prometheus metrics at `/metrics`. Needs the `metrics` extra (`pip install gateway[metrics]`), which the Docker image installs; setting this without it refuses to start. |
@@ -563,10 +563,11 @@ never guesses a provider's location from its brand. `region` accepts `us` or
 weight, default 1, not a limit. Use rate-limit rules for enforced limits, including
 `max_concurrent`. A sticky session falls back when those limits refuse its provider.
 
-Send `Otari-Conversation-Id` to reuse the provider and credential that served the
-conversation. `session_ttl_seconds` sets the inactivity expiry (1–86400 seconds,
-default 3600), refreshed by successful responses. Requests without a conversation
-ID are ranked independently.
+A conversation in a [session](sessions-reference.md), named by
+`Otari-Conversation-Id` or an agent harness's own session header, or outside one
+sharing a `prompt_cache_key` or its opening messages, reuses the provider and
+credential that served it. `session_ttl_seconds` sets the inactivity expiry
+(1–86400 seconds, default 3600), refreshed by successful responses.
 
 Both `country_header` and `default_region` are unset by default. With a trusted
 country header, US visitors prefer US endpoints and visitors in EU member
@@ -1569,7 +1570,9 @@ Rules for instances:
   cannot be declared. A search instance's `fetch_tool` names the fetch instance that
   enriches its results; without one, `web_fetch_default_tool` does. Each page it
   reads is billed as a fetch on that instance, at the cost its provider reports, or
-  else at the instance's price.
+  else at the instance's price. A `fetch_tool` of `none`, in any case, reads no
+  page: a result without page text keeps its snippet, and no fetch price is
+  needed for the instance's searches.
 - A name contains no `/` or `:`, is not `builtin_fetch` or `none` in any case
   (`None` and `BUILTIN_FETCH` are reserved too), and is unique across both maps.
 - `options` are checked against the provider's options. A search instance may also
@@ -1860,15 +1863,15 @@ An invitation over a limit is still created, and its link is returned to share
 by hand, as when mail is off: the link costs the deployment nothing, and
 refusing would stop a legitimate admin partway through a bulk invite.
 
-A member added directly through `POST /api/v1/organizations/me/members` gets
-no invitation link, so on a deployment with no mail and no provider sign-in a
-new address waits for an operator's password link. Invite it instead, since the
-invitation link can set its first password.
+An invitation link can set its invitee's first password, which is what lets
+somebody in on a deployment with no mail and no provider sign-in: the link is
+shared by hand. Without one, a new address waits for an operator's password
+link.
 
 ## Signup
 
 `open_signup` (default `false`) decides what signup and a first Google or GitHub
-sign-in do with an address nobody has added or invited. `true` gives each new
+sign-in do with an address no organization still wants. `true` gives each new
 address an organization of its own. The signup form needs [mail](#mail)
 configured either way, because it sends a verification link; a provider sign-in
 does not. See [Signup](sign-in.md#signup).

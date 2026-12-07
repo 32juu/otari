@@ -521,170 +521,6 @@
         "title": "ActivationIssuedKeyPublic",
         "type": "object"
       },
-      "ActiveOrganizationMemberCreateRequest": {
-        "description": "Add someone to the caller's organization, optionally into workspaces at once.",
-        "properties": {
-          "email": {
-            "format": "email",
-            "maxLength": 255,
-            "title": "Email",
-            "type": "string"
-          },
-          "role": {
-            "default": "member",
-            "enum": [
-              "owner",
-              "admin",
-              "member",
-              "viewer"
-            ],
-            "title": "Role",
-            "type": "string"
-          },
-          "workspace_assignments": {
-            "anyOf": [
-              {
-                "items": {
-                  "$ref": "#/components/schemas/WorkspaceAssignmentRequest"
-                },
-                "maxItems": 50,
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Workspace Assignments"
-          }
-        },
-        "required": [
-          "email"
-        ],
-        "title": "ActiveOrganizationMemberCreateRequest",
-        "type": "object"
-      },
-      "ActiveOrganizationMemberCreateResultPublic": {
-        "description": "The outcome of adding a member directly.\n\nThe platform answers ``invited`` on both its branches, because being added\nthere always needs acceptance. A direct add here needs none, so it answers\non the other arm of the same union, ``active``, and the invitation fields\nstay null; inviting answers ``InviteOrganizationMemberResultPublic``.",
-        "properties": {
-          "attribution_user_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Attribution User Id"
-          },
-          "created_at": {
-            "anyOf": [
-              {
-                "format": "date-time",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Created At"
-          },
-          "email": {
-            "title": "Email",
-            "type": "string"
-          },
-          "expires_at": {
-            "anyOf": [
-              {
-                "format": "date-time",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Expires At"
-          },
-          "full_name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Full Name"
-          },
-          "invitation_id": {
-            "anyOf": [
-              {
-                "format": "uuid",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Invitation Id"
-          },
-          "organization_member_id": {
-            "anyOf": [
-              {
-                "format": "uuid",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Organization Member Id"
-          },
-          "role": {
-            "title": "Role",
-            "type": "string"
-          },
-          "status": {
-            "enum": [
-              "active",
-              "invited"
-            ],
-            "title": "Status",
-            "type": "string"
-          },
-          "updated_at": {
-            "anyOf": [
-              {
-                "format": "date-time",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Updated At"
-          },
-          "user_id": {
-            "anyOf": [
-              {
-                "format": "uuid",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "User Id"
-          }
-        },
-        "required": [
-          "status",
-          "email",
-          "role"
-        ],
-        "title": "ActiveOrganizationMemberCreateResultPublic",
-        "type": "object"
-      },
       "ActiveOrganizationMemberPublic": {
         "description": "A member row joined to the identity behind it, as the roster shows it.\n\nField-for-field the platform's shape, so the ported roster page is not\nrewritten around a new contract, except that ``email`` is nullable here (a\nlocal operator identity has no sign-in address).\n\n``invitation_id`` and ``invitation_expires_at`` name an ``invited`` row's\ncurrent invitation, which may have expired, so the roster can offer to\nrevoke or reissue it.\n\n``is_sso_account`` records how the account came about, not whether the\nconnection still admits it: an organization that repoints or drops its\nconnection leaves the account provisioned by one and unable to sign in.\n\n``attribution_user_id`` is the addition the platform has no counterpart for.\nKeys, budgets, and usage attach to the gateway's string-keyed ``users`` row,\nnot to this UUID identity, so this carries the ``user_id`` a caller passes to\nwhen minting a key for this member. It is null when no usable row\nexists (nobody minted one, or it was soft-deleted through\nsoft-deleted), which is the signal not to offer this member as a key\nowner: key creation would refuse. How the two ids converge is the open\nquestion in otari-ai#1727; this field is the join until it is answered, and\nis what lets either answer land without the dashboard changing.",
         "properties": {
@@ -1004,7 +840,7 @@
                 "maxProperties": 255,
                 "minProperties": 2,
                 "patternProperties": {
-                  "^[^:\\s]+:\\S+$": {
+                  "^[^:/\\s]+[:/]\\S+$": {
                     "anyOf": [
                       {
                         "maxLength": 1024,
@@ -1025,7 +861,7 @@
                 "type": "null"
               }
             ],
-            "description": "The models the subagent may be sent to, as Otari model ids (`<provider>:<model>`), each with what it is for (or null when the name says enough). Required for `pi`, refused for `claude-code`.",
+            "description": "The models the subagent may be sent to, each named as a request names it (a catalog id, `<vendor>/<model>`, or a pinned `<provider>:<model>`), with what it is for (or null when the name says enough). A bare name with neither separator is refused, also where the catalog lists a model under one. Required for `pi`, refused for `claude-code`.",
             "title": "Candidates"
           },
           "description": {
@@ -3018,7 +2854,7 @@
         "description": "A new entry, and how many existing accounts it now blocks.",
         "properties": {
           "blocked_account_count": {
-            "description": "How many existing accounts the entry matches. Their dashboard sessions were ended.",
+            "description": "How many existing accounts the entry matches. Their dashboard sessions were ended, and their API keys are refused while the entry stands.",
             "title": "Blocked Account Count",
             "type": "integer"
           },
@@ -3978,7 +3814,7 @@
         "type": "object"
       },
       "CallerIdentityPublic": {
-        "description": "Who the caller is, as against what they may do.\n\nThe account control at the foot of the dashboard's sidebar draws a person,\nand no authenticated route reported the caller's own name or address, so it\ndrew a role for everybody who could reach it: \"Operator\", which is not a\nname and on a multi-tenant deployment was not even true\n(mozilla-ai/otari#832).\n\nCarried on the membership context for the reason ``deployment_operator`` is:\nthe shell reads that context before it paints, so an identity taken from it\nneeds no request of its own and cannot arrive a beat after the chrome it\nnames. Publishing it costs nothing either, since it is the caller's own\nidentity and they are holding the credential that resolved to it.\n\n``email`` and ``full_name`` are nullable for opposite reasons. A local\noperator identity has no address, because first boot provisions it with a\nname and nothing to sign in with but the master key; a member added by\naddress has no name until they claim the identity and supply one. So a shell\nhas to be ready to draw either one alone.",
+        "description": "Who the caller is, as against what they may do.\n\nThe account control at the foot of the dashboard's sidebar draws a person,\nand no authenticated route reported the caller's own name or address, so it\ndrew a role for everybody who could reach it: \"Operator\", which is not a\nname and on a multi-tenant deployment was not even true\n(mozilla-ai/otari#832).\n\nCarried on the membership context for the reason ``deployment_operator`` is:\nthe shell reads that context before it paints, so an identity taken from it\nneeds no request of its own and cannot arrive a beat after the chrome it\nnames. Publishing it costs nothing either, since it is the caller's own\nidentity and they are holding the credential that resolved to it.\n\n``email`` and ``full_name`` are nullable for opposite reasons. A local\noperator identity has no address, because first boot provisions it with a\nname and nothing to sign in with but the master key; an invited member has\nno name until they claim the identity and supply one. So a shell has to be\nready to draw either one alone.",
         "properties": {
           "avatar_face": {
             "anyOf": [
@@ -6406,7 +6242,7 @@
                 "type": "null"
               }
             ],
-            "description": "A search instance's enrichment fetch instance. Null means the fetch default enriches it.",
+            "description": "A search instance's enrichment fetch instance, or none for no page. Null: the fetch default.",
             "title": "Fetch Tool"
           },
           "has_api_key": {
@@ -7655,7 +7491,7 @@
                 "type": "null"
               }
             ],
-            "description": "For a search instance: the fetch instance that enriches its results, a configured or stored one or builtin_fetch. Omit it for the fetch default.",
+            "description": "For a search instance: the fetch instance that enriches its results, a configured or stored one or builtin_fetch, or none to read no page. Omit it for the fetch default.",
             "title": "Fetch Tool"
           },
           "kind": {
@@ -7884,7 +7720,7 @@
                 "type": "null"
               }
             ],
-            "description": "A search instance's enrichment fetch instance. Null means the fetch default enriches it.",
+            "description": "A search instance's enrichment fetch instance, or none for no page. Null: the fetch default.",
             "title": "Fetch Tool"
           },
           "kind": {
@@ -8349,7 +8185,7 @@
             "type": "array"
           },
           "open_signup": {
-            "description": "Whether POST /api/v1/auth/signup creates an account for an address nobody has added yet, each with an organization of its own, or only lets an address an admin already put on the roster set its password. The signup page reads as registration or as claiming an invitation accordingly, and the sign-in screen links to it with the wording that matches.",
+            "description": "Whether POST /api/v1/auth/signup creates an account for an address no organization wants, each with an organization of its own, or only lets an address an organization still wants set its password. The signup page reads as registration or as claiming an invitation accordingly, and the sign-in screen links to it with the wording that matches.",
             "title": "Open Signup",
             "type": "boolean"
           },
@@ -14259,7 +14095,7 @@
         "type": "object"
       },
       "InviteOrganizationMemberRequest": {
-        "description": "Invite an address to the caller's organization, optionally into workspaces at once.\n\nField-for-field ``ActiveOrganizationMemberCreateRequest``'s twin: the two\nrequests ask for the same thing and differ only in what creating one\nproduces (this lands ``invited`` and emails a link; that lands ``active``\nimmediately).",
+        "description": "Invite an address to the caller's organization, optionally into workspaces at once.",
         "properties": {
           "email": {
             "format": "email",
@@ -15013,7 +14849,7 @@
                 "type": "null"
               }
             ],
-            "description": "A search instance's enrichment fetch instance. Null means the fetch default enriches it.",
+            "description": "A search instance's enrichment fetch instance, or none for no page. Null: the fetch default.",
             "title": "Fetch Tool"
           },
           "kind": {
@@ -18574,7 +18410,7 @@
           },
           "password_removed": {
             "default": false,
-            "description": "Whether this sign-in removed a password the account held: the first provider sign-in on an address nobody had proven removes the password set before then. The person can set a new one from Account settings.",
+            "description": "Whether this sign-in removed a password the account held: a sign-in through a link the account already holds retires the credentials set before it where its address carried no proof.",
             "title": "Password Removed",
             "type": "boolean"
           },
@@ -19717,6 +19553,19 @@
             "description": "Required unless the provider takes no key.",
             "title": "Api Key"
           },
+          "fetch_tool": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "On a search key, none reads no page of its results. Refused on a fetch key.",
+            "title": "Fetch Tool"
+          },
           "kind": {
             "default": "search",
             "description": "Whether the key serves the search tool or the fetch tool, and enrichment. Fixed once created.",
@@ -19790,6 +19639,18 @@
             "format": "date-time",
             "title": "Created At",
             "type": "string"
+          },
+          "fetch_tool": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "none on a search key that reads no page.",
+            "title": "Fetch Tool"
           },
           "id": {
             "format": "uuid",
@@ -19877,7 +19738,7 @@
         "type": "object"
       },
       "OrgWebSearchKeyUpdateRequest": {
-        "description": "A partial update: only what is set is applied, and ``null`` clears ``api_base`` or ``options``.\n\n``kind`` is fixed once a key is created, so sending it is refused.",
+        "description": "A partial update: only what is set is applied, and ``null`` clears ``api_base``, ``options`` or ``fetch_tool``.\n\n``kind`` is fixed once a key is created, so sending it is refused.",
         "properties": {
           "api_base": {
             "anyOf": [
@@ -19902,6 +19763,19 @@
               }
             ],
             "title": "Api Key"
+          },
+          "fetch_tool": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "none, on a search key; null clears it.",
+            "title": "Fetch Tool"
           },
           "name": {
             "anyOf": [
@@ -27138,7 +27012,7 @@
                 "type": "null"
               }
             ],
-            "description": "The native options a tool may set, under the provider's own names. Null when there is no schema for the provider yet, so a tool's options are passed unchecked.",
+            "description": "The native options a tool may set, under the provider's own names.",
             "title": "Options"
           },
           "query_in_url": {
@@ -27542,7 +27416,7 @@
                 "type": "null"
               }
             ],
-            "description": "For a search instance: the fetch instance that enriches its results, a configured or stored one or builtin_fetch. Omit it for the fetch default.",
+            "description": "For a search instance: the fetch instance that enriches its results, a configured or stored one or builtin_fetch, or none to read no page. Omit it for the fetch default.",
             "title": "Fetch Tool"
           },
           "kind": {
@@ -27777,6 +27651,40 @@
         "title": "SendTestMailResponse",
         "type": "object"
       },
+      "SessionModelPublic": {
+        "description": "One model a session's requests named.",
+        "properties": {
+          "maker": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The maker's vendor slug, the prefix of a catalog id (`deepseek`, `moonshotai`); null where nobody can say who made it.",
+            "title": "Maker"
+          },
+          "model": {
+            "description": "The id its spans named it by; of several spellings, the one with the most tokens.",
+            "title": "Model",
+            "type": "string"
+          },
+          "name": {
+            "description": "The catalog's name for the model, or, for a model the catalog does not list, its id without the maker's prefix.",
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "model",
+          "name",
+          "maker"
+        ],
+        "title": "SessionModelPublic",
+        "type": "object"
+      },
       "SessionResponse": {
         "description": "A freshly minted dashboard session (the token travels only in the cookie).",
         "properties": {
@@ -28002,8 +27910,21 @@
       "SignupRequest": {
         "description": "Set a password for an address, claiming or registering it.",
         "properties": {
+          "challenge_token": {
+            "anyOf": [
+              {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Proof from the deployment's signup challenge, such as a CAPTCHA token. Ignored where the deployment asks for none. At most 4096 characters: a longer value is refused with 422 whatever the deployment asks for.",
+            "title": "Challenge Token"
+          },
           "email": {
-            "description": "The address to sign in with. An address an admin added or invited where this deployment keeps signup closed; any address where the bootstrap reports open_signup.",
+            "description": "The address to sign in with. Where this deployment keeps signup closed, an address an organization still wants: an active member, or an invitee with a pending invitation. Any address where the bootstrap reports open_signup.",
             "maxLength": 255,
             "title": "Email",
             "type": "string"
@@ -28575,7 +28496,7 @@
           },
           "password_removed": {
             "default": false,
-            "description": "Whether this sign-in removed a password the account held: the first provider sign-in on an address nobody had proven removes the password set before then.",
+            "description": "Whether this sign-in removed a password the account held: a sign-in through a link the account already holds retires the credentials set before it where its address carried no proof.",
             "title": "Password Removed",
             "type": "boolean"
           },
@@ -28672,7 +28593,7 @@
                 "type": "null"
               }
             ],
-            "description": "A search instance's enrichment fetch instance. Null means the fetch default enriches it.",
+            "description": "A search instance's enrichment fetch instance, or none for no page. Null: the fetch default.",
             "title": "Fetch Tool"
           },
           "kind": {
@@ -29684,6 +29605,179 @@
         "title": "TraceDetailPublic",
         "type": "object"
       },
+      "TraceListItemPublic": {
+        "description": "One agent session as the session list shows it, with the models it used.",
+        "properties": {
+          "api_key_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Api Key Id"
+          },
+          "client_language": {
+            "anyOf": [
+              {
+                "enum": [
+                  "python",
+                  "javascript",
+                  "go",
+                  "java",
+                  "rust",
+                  "ruby"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The language the client was written in, from its SDK's headers or its HTTP library's User-Agent. `javascript` covers TypeScript.",
+            "title": "Client Language"
+          },
+          "client_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The client's version, from its own User-Agent.",
+            "title": "Client Version"
+          },
+          "cost": {
+            "description": "USD, a snapshot of the usage rows' cost. Usage stays the billing record.",
+            "title": "Cost",
+            "type": "number"
+          },
+          "error_count": {
+            "description": "Spans that ended in an error no fallback recovered, including tools' errors, which do not fail the session.",
+            "title": "Error Count",
+            "type": "integer"
+          },
+          "harness": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The agent or client that sent the requests, from its User-Agent.",
+            "title": "Harness"
+          },
+          "input_tokens": {
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "last_activity_at": {
+            "format": "date-time",
+            "title": "Last Activity At",
+            "type": "string"
+          },
+          "models": {
+            "description": "Every model the session's spans name, a failed attempt's included, one per model however many ids it was requested as: the most tokens first, then the first used.",
+            "items": {
+              "$ref": "#/components/schemas/SessionModelPublic"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "output_tokens": {
+            "title": "Output Tokens",
+            "type": "integer"
+          },
+          "private": {
+            "default": false,
+            "description": "Whether any of its model requests was served inside an attested enclave, encrypted by the client.",
+            "title": "Private",
+            "type": "boolean"
+          },
+          "session_source": {
+            "description": "What grouped the session's requests: the client's own id, its agent harness's id, an OTLP conversation id, or nothing (a single request).",
+            "enum": [
+              "client",
+              "harness",
+              "otlp",
+              "none"
+            ],
+            "title": "Session Source",
+            "type": "string"
+          },
+          "span_count": {
+            "title": "Span Count",
+            "type": "integer"
+          },
+          "started_at": {
+            "format": "date-time",
+            "title": "Started At",
+            "type": "string"
+          },
+          "step_count": {
+            "description": "Requests the gateway served in the session.",
+            "title": "Step Count",
+            "type": "integer"
+          },
+          "trace_id": {
+            "title": "Trace Id",
+            "type": "string"
+          },
+          "user_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Id"
+          },
+          "workspace_id": {
+            "format": "uuid",
+            "title": "Workspace Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "trace_id",
+          "workspace_id",
+          "user_id",
+          "api_key_id",
+          "session_source",
+          "harness",
+          "name",
+          "started_at",
+          "last_activity_at",
+          "step_count",
+          "span_count",
+          "error_count",
+          "input_tokens",
+          "output_tokens",
+          "cost",
+          "models"
+        ],
+        "title": "TraceListItemPublic",
+        "type": "object"
+      },
       "TraceListPublic": {
         "properties": {
           "has_more": {
@@ -29692,7 +29786,7 @@
           },
           "items": {
             "items": {
-              "$ref": "#/components/schemas/TraceSummaryPublic"
+              "$ref": "#/components/schemas/TraceListItemPublic"
             },
             "title": "Items",
             "type": "array"
@@ -29825,6 +29919,12 @@
           "output_tokens": {
             "title": "Output Tokens",
             "type": "integer"
+          },
+          "private": {
+            "default": false,
+            "description": "Whether any of its model requests was served inside an attested enclave, encrypted by the client.",
+            "title": "Private",
+            "type": "boolean"
           },
           "session_source": {
             "description": "What grouped the session's requests: the client's own id, its agent harness's id, an OTLP conversation id, or nothing (a single request).",
@@ -31002,7 +31102,7 @@
                 "type": "null"
               }
             ],
-            "description": "For a search instance: the fetch instance that enriches its results. Null clears it.",
+            "description": "For a search instance: the fetch instance that enriches its results, or none. Null clears it.",
             "title": "Fetch Tool"
           },
           "kind": {
@@ -33968,7 +34068,7 @@
         "type": "object"
       },
       "WorkspaceAssignmentRequest": {
-        "description": "A workspace and the role to grant in it, applied when a member is added.",
+        "description": "A workspace and the role to grant in it, applied when a member joins.",
         "properties": {
           "role": {
             "default": "member",
@@ -36862,7 +36962,7 @@
         ]
       },
       "post": {
-        "description": "Block an address, or a domain and its subdomains, from holding an account on this deployment.\n\nA blocked address cannot sign up, be added to or invited into an organization, or sign in by password,\npasskey or provider, and nothing is mailed to it for signup, verification or a password reset. Every\nexisting account the entry matches has its dashboard sessions ended now; the account itself is kept, so\nremoving the entry lets it sign in again. API keys are not affected.\n\nRefused with 400 for a value that is neither an address nor a domain, or one that would block your own\naddress or the deployment's bootstrap operator's, and with 409 for one already blocked.",
+        "description": "Block an address, or a domain and its subdomains, from holding an account on this deployment.\n\nA blocked address cannot sign up, be invited into an organization, or sign in by password,\npasskey or provider, and nothing is mailed to it for signup, verification or a password reset. Every\nexisting account the entry matches has its dashboard sessions ended now, and its API keys are refused with 401\nwhile the entry stands. The account and its keys are kept, so removing the entry lets it sign in and its keys\nwork again, unless another entry, such as its domain, still matches it.\n\nRefused with 400 for a value that is neither an address nor a domain, or one that would block your own\naddress or the deployment's bootstrap operator's, and with 409 for one already blocked.",
         "operationId": "admin-block_email",
         "requestBody": {
           "content": {
@@ -38846,7 +38946,7 @@
     },
     "/api/v1/auth/signup": {
       "post": {
-        "description": "Claim a roster identity, register a new one, or do nothing: the response never says which.\n\nWhich of the three this deployment will do is ``open_signup``, published in\nthe bootstrap so the page can say so before anyone types an address.\n\nNo session is minted. A newly claimed or registered identity is hard-blocked\nfrom signing in until it verifies, so there is nothing yet to sign it into.\n\nRefused with a 400 where the deployment publishes terms and ``terms_accepted``\nis not set, whatever the address.\n\nWith an ``invite`` that names this address, the account is verified as it is\ncreated and ``verified`` says so: the invitation reached the mailbox, so a\nverification email would prove nothing more. Only the token's holder learns that.",
+        "description": "Claim a roster identity, register a new one, or do nothing: the response never says which.\n\nWhich of the three this deployment will do is ``open_signup``, published in\nthe bootstrap so the page can say so before anyone types an address.\n\nNo session is minted. A newly claimed or registered identity is hard-blocked\nfrom signing in until it verifies, so there is nothing yet to sign it into.\n\nRefused with a 400 where the deployment publishes terms and ``terms_accepted``\nis not set, whatever the address. Also refused with a 400 and code\n``disposable_email_address`` when the deployment's signup policy rejects a\ndisposable email domain, including for invited addresses. Refused with a 403\nand code ``signup_verification_required`` when the deployment's signup\nchallenge (a CAPTCHA) does not admit ``challenge_token``, before any of that.\n\nWith an ``invite`` that names this address, the account is verified as it is\ncreated and ``verified`` says so: the invitation reached the mailbox, so a\nverification email would prove nothing more. Only the token's holder learns that.",
         "operationId": "auth-signup",
         "requestBody": {
           "content": {
@@ -51704,7 +51804,7 @@
     },
     "/api/v1/organizations/me/member-invitations": {
       "post": {
-        "description": "Invite an address to the caller's active organization by email.\n\nOrganization owners and admins only. Unlike ``POST /me/members``, the\nmembership lands ``invited`` rather than ``active``: it becomes active\nonce the recipient accepts (``POST /api/v1/invitations/accept``). When the\nemail did not go out (``mail_sent`` is false: mail is not configured, the\nsend failed, or the invitation mail limit was reached), the response\ncarries the accept link so the caller can share it themselves, except under\n``open_signup`` to a caller who is not a deployment operator, whose invitee\naccepts from their pending invitations once signed in. An address whose\ninvitation is still pending is refused; reissue that invitation to send a\nnew link.",
+        "description": "Invite an address to the caller's active organization by email.\n\nOrganization owners and admins only. The membership lands ``invited``\nrather than ``active``: it becomes active once the recipient accepts\n(``POST /api/v1/invitations/accept``). When the email did not go out\n(``mail_sent`` is false: mail is not configured, the send failed, or the\ninvitation mail limit was reached), the response carries the accept link so\nthe caller can share it themselves, except under\n``open_signup`` to a caller who is not a deployment operator, whose invitee\naccepts from their pending invitations once signed in. An address whose\ninvitation is still pending is refused; reissue that invitation to send a\nnew link.",
         "operationId": "organizations-invite_active_organization_member",
         "requestBody": {
           "content": {
@@ -51989,54 +52089,6 @@
           }
         ],
         "summary": "List Active Organization Members",
-        "tags": [
-          "organizations"
-        ]
-      },
-      "post": {
-        "description": "Add a member to the caller's active organization, by email address.\n\nOrganization owners and admins only. The member is active immediately, with\nno invitation to accept and no email sent, so the person has to be told\nsome other way. An address that belongs to no identity yet creates one,\nwhich gets in by signing up, by \"Forgot your password?\" or by a Google or\nGitHub sign-in; on a deployment with no mail and no provider it waits for\nan operator's password link, so invite it instead\n(``POST /me/member-invitations``), whose link can set its first password.\n\nOn a deployment with ``open_signup`` on, only a deployment operator may add\nmembers this way (403 for anyone else, who invites instead). An address at an\nemail domain another organization has verified is refused with 409.",
-        "operationId": "organizations-create_active_organization_member",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ActiveOrganizationMemberCreateRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ActiveOrganizationMemberCreateResultPublic"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "ApiKeyAuth": []
-          },
-          {
-            "XApiKeyAuth": []
-          }
-        ],
-        "summary": "Create Active Organization Member",
         "tags": [
           "organizations"
         ]
@@ -57994,7 +58046,7 @@
         ]
       },
       "patch": {
-        "description": "Rename a key, replace its secret, or change its api_base or options. Organization owners and admins only.\n\nIts kind and provider are fixed. A new api_base on a key that holds a secret\nneeds that secret in the same request, `api_key` and any masked `options`\nentry, since the next call sends it to the new host. Clearing api_base needs\nneither.",
+        "description": "Change a key's name, secret, api_base, options or fetch_tool. Organization owners and admins only.\n\nIts kind and provider are fixed. A new api_base on a key that holds a secret\nneeds that secret in the same request, `api_key` and any masked `options`\nentry, since the next call sends it to the new host. Clearing api_base needs\nneither.",
         "operationId": "web-search-keys-update_org_web_search_key",
         "parameters": [
           {
@@ -66654,7 +66706,7 @@
     },
     "/api/v1/videos": {
       "get": {
-        "description": "The caller's video jobs, newest first, from the gateway's own records.\n\nA key sees the jobs its user started in its workspace; the master key sees\nevery job. The records say what the gateway knows without asking a\nprovider; a job's status is ``GET /api/v1/videos/{video_id}``'s.",
+        "description": "The caller's video jobs, newest first, from the gateway's own records.\n\nA key sees the jobs its user started in its workspace, and a service key\nalso those it started for its owner's end users; the master key sees every\njob. The records say what the gateway knows without asking a provider; a\njob's status is ``GET /api/v1/videos/{video_id}``'s.",
         "operationId": "videos-list_videos",
         "parameters": [
           {
@@ -66711,7 +66763,7 @@
         ]
       },
       "post": {
-        "description": "Start a video generation job.\n\nThe job is returned at once. Poll ``GET /api/v1/videos/{video_id}`` until\nits status is ``completed``, then fetch the video from\n``GET /api/v1/videos/{video_id}/content``. The model must have a per-second\nvideo price, from the catalog or set through the pricing API; one with none\nis refused with 402. The length asked for is reserved against the budget at\nthat price while the job starts, and the job is billed when a retrieval\nfinds it completed. A provider that renders inside this call returns the\njob already completed, billed, and ready for its content.\n\nAuthentication modes:\n- Master key + user field: Use specified user (must exist)\n- API key + user field: Use specified user (must exist)\n- API key without user field: Use the shared \"default\" user",
+        "description": "Start a video generation job.\n\nThe job is returned at once. Poll ``GET /api/v1/videos/{video_id}`` until\nits status is ``completed``, then fetch the video from\n``GET /api/v1/videos/{video_id}/content``. The model must have a per-second\nvideo price, from the catalog or set through the pricing API; one with none\nis refused with 402. The length asked for is reserved against the budget at\nthat price while the job starts, and the job is billed when a retrieval\nfinds it completed. A provider that renders inside this call returns the\njob already completed, billed, and ready for its content.\n\nAuthentication modes:\n- Master key + user field: Use specified user (must exist)\n- API key + user field: Use specified user (must exist)\n- API key without user field: Use the shared \"default\" user\n- Service key: a ``user`` field names one of the key owner's end users,\n  created on first use on the budget ``Otari-End-User-Budget`` names (or\n  the key's default), and the job is reserved against that end user's budget.",
         "operationId": "videos-create_video",
         "requestBody": {
           "content": {
@@ -66764,7 +66816,7 @@
     },
     "/api/v1/videos/{video_id}": {
       "get": {
-        "description": "The job's status, from its record once it completed, else from the provider that runs it.\n\nThe first retrieval that finds the job completed bills its length at the\nmodel's per-second video price. A job whose length neither the provider\nnor the request states is billed what the provider charged for it, else\nthe length its reservation assumed. A key reads only the jobs its user\nstarted in its workspace; the master key reads any job.",
+        "description": "The job's status, from its record once it completed, else from the provider that runs it.\n\nThe first retrieval that finds the job completed bills its length at the\nmodel's per-second video price. A job whose length neither the provider\nnor the request states is billed what the provider charged for it, else\nthe length its reservation assumed. A key reads only the jobs its user\nstarted in its workspace, and a service key also those it started for its\nowner's end users; the master key reads any job.",
         "operationId": "videos-retrieve_video",
         "parameters": [
           {
@@ -66818,7 +66870,7 @@
     },
     "/api/v1/videos/{video_id}/content": {
       "get": {
-        "description": "The finished video's bytes, in the provider's media type.\n\nReads the job first, so a completed job is billed here as it would be on\n``GET /api/v1/videos/{video_id}``. A job still running, or one that failed,\nis a 409 naming its status.",
+        "description": "The finished video's bytes, in the provider's media type.\n\nReads the job first, so a completed job is billed here as it would be on\n``GET /api/v1/videos/{video_id}``. A job still running, or one that failed,\nis a 409 naming its status. A job whose provider returned the video inline,\nwith no URL saved from a later response, is asked of the provider on each\nread. A completion with no downloadable output is a 409 whether the provider\nstill holds the job or has forgotten it: Otari keeps no video bytes of its own.",
         "operationId": "videos-retrieve_video_content",
         "parameters": [
           {
@@ -66839,7 +66891,7 @@
             "description": "The video, in the provider's media type"
           },
           "409": {
-            "description": "The job has not completed"
+            "description": "The job has not completed, or it completed with no downloadable output: the provider returned the video inline only, and may or may not still hold the job"
           },
           "422": {
             "content": {

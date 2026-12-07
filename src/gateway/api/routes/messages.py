@@ -38,7 +38,7 @@ from gateway.api.deps import (
 from gateway.api.error_body import BodyHTTPException
 from gateway.api.key_scopes import key_scope, may_read_files
 from gateway.api.routes._guardrail_targets import messages_targets
-from gateway.api.routes._helpers import routing_signal, with_retry_hint
+from gateway.api.routes._helpers import opening_digest, routing_signal, with_retry_hint
 from gateway.api.routes._idempotency import IdempotencyGuardDep, IdempotentReplay
 from gateway.api.routes._normalize import (
     container_copies_step,
@@ -67,6 +67,7 @@ from gateway.api.routes._request_tags import (
 )
 from gateway.api.routes._schema_derive import SESSION_LABEL_DESC, SESSION_LABEL_MAX_LENGTH, derive_request_base
 from gateway.api.routes._tools import _strip_gateway_fields
+from gateway.api.routes._unavailable_files import report_unavailable_files
 from gateway.core.config import GatewayConfig
 from gateway.core.error_codes import INVALID_REQUEST, ErrorKind, body_fields_of, error_headers
 from gateway.core.unit_of_work import UnitOfWork
@@ -781,6 +782,12 @@ class _MessagesAdapter:
                 mapping.status_code,
                 with_retry_hint(exc, mapping.status_code, failure.headers),
             )
+        # Anthropic's own answer to an overload, so its clients back off as they would from Anthropic.
+        # The status decides, so another 5xx whose body says overloaded keeps the generic answer.
+        if upstream_exception_shape(exc)[1] == 529:
+            return _anthropic_error(
+                _ERR_OVERLOADED, _STREAM_ERROR_MESSAGES[_ERR_OVERLOADED], 529, with_retry_hint(exc, 529, None)
+            )
         return _anthropic_error(
             _ERR_API,
             failure.unclassified_detail(_PROVIDER_ERROR),
@@ -976,6 +983,9 @@ async def create_message(
     web_search.
     """
     adapter = _adapter_for(config)
+    report_files = report_unavailable_files(
+        raw_request, lambda detail: adapter.error(400, detail, ErrorKind.INVALID_REQUEST)
+    )
     user_from_metadata = request.metadata.get("user_id") if request.metadata else None
     merged_betas = _merge_anthropic_betas(request.betas, raw_request)
     if merged_betas is not None:
@@ -1078,7 +1088,11 @@ async def create_message(
             master_key_user_required_detail=_MASTER_KEY_USER_REQUIRED,
             user_forbidden_detail=_USER_FORBIDDEN,
             streaming=bool(request.stream),
-            routing_signal=lambda: routing_signal(raw_request),
+            routing_signal=lambda: routing_signal(
+                raw_request,
+                prompt_cache_key=request.prompt_cache_key,
+                opening=opening_digest(request.system, request.messages),
+            ),
             normalize_messages=_normalize,
             declared=declared,
             code_execution_policies=tool_ports.code_execution_policy,
@@ -1195,6 +1209,7 @@ async def create_message(
             base_request_fields=request_fields,
             prepare_kwargs=prepare_kwargs,
             response=response,
+            report_unavailable_files=report_files,
         )
 
     # ------------------------------------------------------------------

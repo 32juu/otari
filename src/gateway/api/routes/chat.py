@@ -28,7 +28,12 @@ from gateway.api.deps import (
 )
 from gateway.api.key_scopes import key_scope, may_read_files
 from gateway.api.routes._guardrail_targets import chat_targets
-from gateway.api.routes._helpers import USER_MISMATCH_METADATA_DETAIL, routing_signal, with_retry_hint
+from gateway.api.routes._helpers import (
+    USER_MISMATCH_METADATA_DETAIL,
+    opening_digest,
+    routing_signal,
+    with_retry_hint,
+)
 from gateway.api.routes._idempotency import IdempotencyGuard, IdempotencyGuardDep, IdempotentReplay
 from gateway.api.routes._normalize import normalize_request_messages, sandbox_requested
 from gateway.api.routes._pipeline import (
@@ -104,6 +109,8 @@ router = APIRouter(prefix="/chat", tags=["chat"])
 # it is so new rows compare with old ones.
 USAGE_ENDPOINT = "/v1/chat/completions"
 
+_ROLES_WITH_CONTENT = frozenset({"system", "developer", "user"})
+
 __all__ = [
     "ChatCompletionRequest",
     "chat_completions",
@@ -154,9 +161,24 @@ class ChatCompletionRequest(derive_request_base(CompletionParams)):  # type: ign
     @field_validator("messages")
     @classmethod
     def validate_message_structure(cls, v: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Refuse a message no provider would accept, as the caller's 422 rather than a provider failure.
+
+        A system, developer or user message needs ``content``, a string or a
+        list of parts, as OpenAI's contract says. Mistral's SDK checks that
+        before it sends anything, so without this a malformed message surfaced
+        as a 502 and an error log.
+        """
         for i, message in enumerate(v):
             if "role" not in message:
                 msg = f"messages[{i}]: 'role' is required"
+                raise ValueError(msg)
+            if not isinstance(message["role"], str) or message["role"] not in _ROLES_WITH_CONTENT:
+                continue
+            content = message.get("content")
+            if not isinstance(content, str) and not (
+                isinstance(content, list) and all(isinstance(part, dict) for part in content)
+            ):
+                msg = f"messages[{i}]: 'content' must be a string or a list of content parts"
                 raise ValueError(msg)
         return v
 
@@ -664,7 +686,11 @@ async def run_chat_completion(
             user_forbidden_detail=USER_MISMATCH_METADATA_DETAIL,
             session_principal=session_principal,
             streaming=bool(request.stream),
-            routing_signal=lambda: routing_signal(raw_request),
+            routing_signal=lambda: routing_signal(
+                raw_request,
+                prompt_cache_key=request.prompt_cache_key,
+                opening=opening_digest(None, request.messages),
+            ),
             normalize_messages=_normalize,
             declared=declared,
             code_execution_policies=tool_ports.code_execution_policy,
