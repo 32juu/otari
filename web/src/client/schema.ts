@@ -341,7 +341,7 @@ export interface paths {
         put?: never;
         /**
          * Set Alias
-         * @description Create or update a stored alias in one workspace, optionally for one user.
+         * @description Create or update a stored alias in one workspace of your organization, optionally for one user.
          */
         post: operations["aliases-set_alias"];
         delete?: never;
@@ -7027,10 +7027,10 @@ export interface paths {
         put?: never;
         /**
          * Set Policy
-         * @description Create or update a stored policy in one workspace, optionally for one user.
+         * @description Create or update a stored policy in one workspace of your organization, optionally for one user.
          *
-         *     Omitting ``workspace_id`` means the deployment's default workspace, which is
-         *     where an operator acting deployment-wide writes.
+         *     Omitting ``workspace_id`` means your organization's default workspace, which
+         *     is where an operator acting deployment-wide writes.
          */
         post: operations["routing-set_policy"];
         delete?: never;
@@ -10380,7 +10380,7 @@ export interface components {
             agent_type: string;
             /**
              * Candidates
-             * @description The models the subagent may be sent to, each named as a request names it (a catalog id, `<vendor>/<model>`, or a pinned `<provider>:<model>`), with what it is for (or null when the name says enough). A bare name with neither separator is refused, also where the catalog lists a model under one. Required for `pi`, refused for `claude-code`.
+             * @description The models the subagent may be sent to, each named as a request names it (a catalog id, `<vendor>/<model>`, a bare name the catalog resolves, or a pinned `<provider>:<model>`), with what it is for (or null when the name says enough). A bare name is taken only where the caller's catalog resolves it as it would a request's model. Required for `pi`, refused for `claude-code`.
              */
             candidates?: {
                 [key: string]: string | null;
@@ -10853,7 +10853,7 @@ export interface components {
             user_id?: string | null;
             /**
              * Workspace Id
-             * @description Workspace this alias belongs to. Omit for the deployment's default workspace. The alias resolves only for requests in that workspace, so two workspaces can each point the same name at a different model.
+             * @description Workspace this alias belongs to, in your organization. Omit for your organization's default workspace. The alias resolves only for requests in that workspace, so two workspaces can each point the same name at a different model.
              */
             workspace_id?: string | null;
         };
@@ -14509,7 +14509,7 @@ export interface components {
             user_id?: string | null;
             /**
              * Workspace Id
-             * @description Resolve `name` and the policy's candidate selectors in this workspace. Omit for the deployment's default workspace.
+             * @description Resolve `name` and the policy's candidate selectors in this workspace. Omit for your organization's default workspace.
              */
             workspace_id?: string | null;
         };
@@ -20115,7 +20115,7 @@ export interface components {
             /** Output Price Per Million */
             output_price_per_million: number;
             /** Pricing Tiers */
-            pricing_tiers: components["schemas"]["PricingTier"][];
+            pricing_tiers: components["schemas"]["StoredPricingTier"][];
             /** @description Every price of the row as a models.dev cost block: each modality's input and output price with its unit, cache and overrides, web_search beside the modalities, and multipliers. A price is per its unit as published (one image, one million tokens, one thousand searches). Given instead of the per-million fields, which are then read out of it; a row always reads back with both. */
             rates: components["schemas"]["RatesDocument-Output"];
             /** Unit */
@@ -21144,7 +21144,7 @@ export interface components {
             user_id?: string | null;
             /**
              * Workspace Id
-             * @description Workspace this policy belongs to. Omit for the deployment's default workspace. The policy resolves only for requests in that workspace, so two workspaces can each define their own 'fast'.
+             * @description Workspace this policy belongs to, in your organization. Omit for your organization's default workspace. The policy resolves only for requests in that workspace, so two workspaces can each define their own 'fast'.
              */
             workspace_id?: string | null;
         };
@@ -21297,7 +21297,7 @@ export interface components {
              */
             price_per_request?: number | null;
             /** Pricing Tiers */
-            pricing_tiers: components["schemas"]["PricingTier"][];
+            pricing_tiers: components["schemas"]["StoredPricingTier"][];
             /** @description Every price of the row as a models.dev cost block: each modality's input and output price with its unit, cache and overrides, web_search beside the modalities, and multipliers. A price is per its unit as published (one image, one million tokens, one thousand searches). Given instead of the per-million fields, which are then read out of it; a row always reads back with both. */
             rates: components["schemas"]["RatesDocument-Output"];
             /**
@@ -21310,7 +21310,7 @@ export interface components {
         };
         /**
          * PricingTier
-         * @description Whole-request price cliff selected by total billable input tokens.
+         * @description Whole-request price cliff selected by total billable input tokens, as a request writes it.
          */
         PricingTier: {
             /** Cache Read Price Per Million */
@@ -23621,6 +23621,27 @@ export interface components {
              * Format: date-time
              */
             uploaded_at: string;
+        };
+        /**
+         * StoredPricingTier
+         * @description A tier read back from a price row, held to no bound its writer did not have.
+         *
+         *     A read shape rather than ``PricingTier``, deliberately: a tier stored before
+         *     its rates were bounded must still list, and validating it on read would turn
+         *     an old row into a 500 on a listing nobody could then repair through it. The
+         *     write shapes are ``PricingTier`` and ``PricingTierConfig``.
+         */
+        StoredPricingTier: {
+            /** Cache Read Price Per Million */
+            cache_read_price_per_million?: number | null;
+            /** Cache Write Price Per Million */
+            cache_write_price_per_million?: number | null;
+            /** Input Price Per Million */
+            input_price_per_million?: number | null;
+            /** Min Input Tokens */
+            min_input_tokens: number;
+            /** Output Price Per Million */
+            output_price_per_million?: number | null;
         };
         /**
          * StoredSearchToolSchema
@@ -27516,7 +27537,7 @@ export interface operations {
             query?: {
                 /** @description Delete the alias scoped to this user. Omit to delete the workspace-wide alias of that name. */
                 user_id?: string | null;
-                /** @description Delete the alias in this workspace. Omit for the deployment's default workspace. */
+                /** @description Delete the alias in this workspace. Omit for your organization's default workspace. */
                 workspace_id?: string | null;
             };
             header?: never;
@@ -38985,7 +39006,7 @@ export interface operations {
             query?: {
                 /** @description Delete the policy scoped to this user. Omit to delete the workspace-wide one. */
                 user_id?: string | null;
-                /** @description Delete the policy in this workspace. Omit for the deployment's default workspace. */
+                /** @description Delete the policy in this workspace. Omit for your organization's default workspace. */
                 workspace_id?: string | null;
             };
             header?: never;

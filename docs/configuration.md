@@ -27,6 +27,40 @@ default_pricing: true
 Providers are added as [hosted providers](hosted-providers.md), on the Hosted
 providers page or under `hosted_providers:`.
 
+### Database URL
+
+`database_url` takes a SQLAlchemy URL. A PostgreSQL URL is read in libpq's
+vocabulary, because that is what a managed database's connection panel prints.
+`sslmode` and `application_name` mean what libpq means by them:
+
+- `sslmode` accepts `disable`, `allow`, `prefer`, `require`, `verify-ca` and
+  `verify-full`. Each is passed to the driver unchanged, so it keeps libpq's
+  meaning: `verify-ca` checks the chain and `verify-full` the chain and the host
+  name, both against `~/.postgresql/root.crt`. `require` does not check the
+  certificate unless that file exists, in which case the driver verifies the
+  chain against it. A URL with no `sslmode` keeps the driver's default.
+- `sslrootcert` loads that file as the CA the server is checked against, so the
+  file must be readable. It is used beside `require`, `verify-ca` or
+  `verify-full`, which verify the chain, and only `verify-full` also checks the
+  host name. Beside `disable`, `allow`, `prefer` or no `sslmode` at all it is
+  ignored, as libpq and the driver ignore it, because those modes do not check
+  the certificate.
+- `application_name` is sent to the server, so the deployment's connections show
+  up under that name in `pg_stat_activity`.
+
+Every other parameter asyncpg itself accepts is passed through to the driver
+unchanged, `prepared_statement_cache_size`, `target_session_attrs` and the rest
+included. A parameter that is libpq's alone, such as `sslcert`, `sslkey` or
+`options`, is refused at startup by name, rather than failing on the first query
+with a `TypeError` from the driver. A URL with no query string connects exactly
+as before.
+
+Two timeouts do not come from the URL. `db_connect_timeout` and
+`db_command_timeout` are supplied to the driver as `connect_args`, which take
+precedence over a `timeout` or `command_timeout` written in `database_url`, so
+set those settings rather than the URL parameters. `db_statement_timeout_ms` sets
+a server-side backstop that fires after the client-side timeout.
+
 String values support `${ENV_VAR}` interpolation; keep credentials in the
 environment or a secret store, not in YAML. A reference to an unset variable
 fails the load. A set but empty variable leaves a `providers` entry with no
@@ -496,6 +530,7 @@ These settings govern how [budgets](budgets.md) are enforced:
 | `budget_strategy` | `for_update` (the default), `cas` (lock-free), or `disabled`, which bypasses budget enforcement for the whole deployment. |
 | `budget_reservation_ttl_sec` | How long a request's budget hold may stay in flight before it is treated as leaked and returned, as for a crashed request. Defaults to 900 (15 minutes); it must comfortably exceed the slowest request the deployment serves. |
 | `budget_estimate_default_output_tokens` | The output tokens a hold assumes for a request that sets no output limit. Defaults to 1024. |
+| `stream_missing_usage_policy` | How a token-priced model is billed for a successful answer, streamed or not, that the provider returned without usage data: `estimate` (the default) charges an estimate of the request's own prompt and output limit, `fail` charges it and records the request as an error, and `allow_free` charges nothing for the model. The output limit is the request's `max_tokens`, or `budget_estimate_default_output_tokens` when it sets none, capped at the model's output limit where models.dev knows it. A model priced per request is unaffected. |
 
 A budget's per-minute limits, `rpm_limit` and `tpm_limit`, are counted in
 `rate_limit_store`, so with Redis they hold across replicas; see
@@ -1512,8 +1547,8 @@ Such a model is charged its price for each successful call, streamed or not:
 - A failed call (including a stream that errors or is abandoned) costs
   nothing.
 - The budget reservation holds the flat amount, not a token estimate.
-- A stream that ends without usage is charged the flat amount, so
-  `stream_missing_usage_policy` does not apply.
+- An answer that completes without usage, streamed or not, is charged the
+  flat amount, so `stream_missing_usage_policy` does not apply.
 - Default pricing never supplies a per-request rate, so the model needs its
   own pricing row.
 
